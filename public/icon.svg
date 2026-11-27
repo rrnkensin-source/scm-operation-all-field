@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1554B5" />
+      <stop offset="55%" stop-color="#2573E8" />
+      <stop offset="100%" stop-color="#0E9F8B" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <rect x="64" y="136" width="384" height="240" rx="48" fill="#FFFFFF" fill-opacity="0.96" />
+  <text x="256" y="242" text-anchor="middle" font-family="Arial, sans-serif" font-weight="900" font-size="76" fill="#1554B5">SCM &amp; EII</text>
+  <text x="256" y="314" text-anchor="middle" font-family="Arial, sans-serif" font-weight="800" font-size="48" fill="#0E9F8B">FIELD</text>
+</svg>

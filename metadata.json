@@ -1,0 +1,6 @@
+{
+  "name": "SCM & EII Field — E&I Team",
+  "description": "Aplikasi Android PWA operasional tim Electrical & Instrumentation (E&I) dan Supply Chain Management (SCM & EII Field) dengan penyimpanan data terintegrasi langsung ke Google Sheets & Google Drive.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
