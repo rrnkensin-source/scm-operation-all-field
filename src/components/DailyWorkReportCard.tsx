@@ -16,6 +16,7 @@ import {
 import {
   EiSortHelpers,
   formatDailyTimeRange,
+  formatDisplayDate,
   normalizeWorkPlacement,
   parseDailyReportCategory,
   parseDailyReportStatus,
@@ -68,9 +69,9 @@ export function DailyWorkReportCard({
             {report.category}
           </span>
           {placement && (
-            <span className="inline-flex items-center gap-1 rounded-lg border border-[#BFD5F8] bg-[#EEF5FF] px-2 py-0.5 text-[10px] font-bold text-[#1554B5]">
-              <MapPin className="h-3 w-3" />
-              {placement}
+            <span className="inline-flex items-center gap-1 rounded-lg border border-[#BFD5F8] bg-[#EEF5FF] px-2 py-0.5 text-left text-[10px] font-bold text-[#1554B5] break-words">
+              <MapPin className="h-3 w-3 shrink-0" />
+              <span>{placement}</span>
             </span>
           )}
         </div>
@@ -112,7 +113,7 @@ export function DailyWorkReportCard({
           {formatDailyTimeRange(report)} WIB
         </span>
         <span className="font-mono text-[11px] text-[#526684]">
-          {report.reportCode} • {report.workDate}
+          {report.reportCode} • {report.workDate ? formatDisplayDate(report.workDate) : '-'}
         </span>
       </div>
 
@@ -267,7 +268,7 @@ export function DailyWorkReportTimelineTable({
                   >
                     <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[#1554B5]">
                       <div className="font-bold">{formatDailyTimeRange(item)}</div>
-                      <div className="text-[10px] text-[#526684]">{item.workDate}</div>
+                      <div className="text-[10px] text-[#526684]">{item.workDate ? formatDisplayDate(item.workDate) : '-'}</div>
                     </td>
                     <td className="px-3 py-2.5 font-semibold text-[#162742]">
                       {sanitizePersonNameOnly(item.technicianName)}

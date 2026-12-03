@@ -1,5 +1,6 @@
 import { Building2, Camera, MapPin, Pencil, Receipt, RefreshCw, User } from 'lucide-react';
 import {
+  formatDisplayDate,
   normalizeWorkPlacement,
   parseScmJobCategory,
   parseScmJobStatus,
@@ -53,9 +54,9 @@ export function ScmJobCard({
             {scmJob.category}
           </span>
           {placement && (
-            <span className="inline-flex items-center gap-1 rounded-lg border border-[#BFD5F8] bg-[#EEF5FF] px-2 py-0.5 text-[10px] font-bold text-[#1554B5]">
-              <MapPin className="h-3 w-3" />
-              {placement}
+            <span className="inline-flex items-center gap-1 rounded-lg border border-[#BFD5F8] bg-[#EEF5FF] px-2 py-0.5 text-left text-[10px] font-bold text-[#1554B5] break-words">
+              <MapPin className="h-3 w-3 shrink-0" />
+              <span>{placement}</span>
             </span>
           )}
         </div>
@@ -162,7 +163,7 @@ export function ScmJobCard({
             {cleanPic}
           </span>
           <span className="font-mono">
-            {scmJob.jobCode} • {scmJob.jobDate || '-'}
+            {scmJob.jobCode} • {scmJob.jobDate ? formatDisplayDate(scmJob.jobDate) : '-'}
           </span>
         </div>
 

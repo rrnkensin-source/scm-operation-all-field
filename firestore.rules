@@ -1,0 +1,114 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidPresence(data) {
+      return data.keys().hasAll([
+          'userId',
+          'workspaceId',
+          'name',
+          'emailHash',
+          'status',
+          'lastSeenMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'workspaceId',
+          'name',
+          'emailHash',
+          'status',
+          'lastSeenMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.workspaceId is string
+        && data.workspaceId == '1O_VZrvJrwxQZBipTYPll9ltVAkmDgSDMYuJ3z1ipzG8'
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.emailHash is string
+        && (
+          data.emailHash.size() == 0
+          || (data.emailHash.size() == 64 && data.emailHash.matches('^[a-f0-9]+$'))
+        )
+        && data.status is string
+        && data.status in ['ONLINE', 'OFFLINE']
+        && data.lastSeenMs is number
+        && data.lastSeenMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /presence/{userId} {
+      allow get: if isSignedIn()
+        && isVerifiedUser()
+        && isValidId(userId)
+        && (
+          userId == request.auth.uid
+          || (resource != null && existing().workspaceId == '1O_VZrvJrwxQZBipTYPll9ltVAkmDgSDMYuJ3z1ipzG8')
+        );
+
+      allow list: if isSignedIn()
+        && isVerifiedUser()
+        && resource.data.workspaceId == '1O_VZrvJrwxQZBipTYPll9ltVAkmDgSDMYuJ3z1ipzG8';
+
+      allow create: if isSignedIn()
+        && isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidPresence(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidPresence(incoming())
+        && incoming().userId == existing().userId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'emailHash',
+          'status',
+          'lastSeenMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn()
+        && isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid;
+    }
+  }
+}

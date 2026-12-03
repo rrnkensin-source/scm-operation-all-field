@@ -1,5 +1,6 @@
 import { Calendar, Camera, MapPin, Pencil, RefreshCw, User, Wrench } from 'lucide-react';
 import {
+  formatDisplayDate,
   normalizeWorkPlacement,
   parseWorkOrderCategory,
   parseWorkOrderStatus,
@@ -54,9 +55,9 @@ export function WorkOrderCard({
             {workOrder.category}
           </span>
           {placement && (
-            <span className="inline-flex items-center gap-1 rounded-lg border border-[#BFD5F8] bg-[#EEF5FF] px-2 py-0.5 text-[10px] font-bold text-[#1554B5]">
-              <MapPin className="h-3 w-3" />
-              {placement}
+            <span className="inline-flex items-center gap-1 rounded-lg border border-[#BFD5F8] bg-[#EEF5FF] px-2 py-0.5 text-left text-[10px] font-bold text-[#1554B5] break-words">
+              <MapPin className="h-3 w-3 shrink-0" />
+              <span>{placement}</span>
             </span>
           )}
         </div>
@@ -103,7 +104,7 @@ export function WorkOrderCard({
               {workOrder.equipmentTag}
             </h4>
             <p className="font-mono text-[11px] font-semibold text-[#526684]">
-              {workOrder.woCode} • {workOrder.reportDate || '-'}
+              {workOrder.woCode} • {workOrder.reportDate ? formatDisplayDate(workOrder.reportDate) : '-'}
             </p>
           </div>
         </div>
@@ -166,7 +167,7 @@ export function WorkOrderCard({
           </span>
           <span className="inline-flex items-center gap-1 font-mono">
             <Calendar className="h-3 w-3" />
-            {workOrder.reportDate || '-'}
+            {workOrder.reportDate ? formatDisplayDate(workOrder.reportDate) : '-'}
           </span>
         </div>
 

@@ -1,4 +1,4 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   EiSeedDefaults,
   parseUnitStatusState,
@@ -34,8 +34,8 @@ export interface UnitImportBatchProgress {
 }
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
 }

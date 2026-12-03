@@ -26,18 +26,28 @@ const UNIT_PAGE_SIZE_OPTIONS = [5, 10, 15, 25, 50, 100];
 interface UnitStatusPageProps {
   unitStatuses: UnitStatusRecord[];
   canManage: boolean;
+  canAdd?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
+  canExport?: boolean;
+  canDownloadDb?: boolean;
   onAddUnit: () => void;
   onEditUnit: (unit: UnitStatusRecord) => void;
   onDeleteUnit: (unitId: string) => Promise<void>;
-  onExportExcel: (filteredUnits: UnitStatusRecord[]) => void;
-  onExportPdf: (filteredUnits: UnitStatusRecord[]) => void;
-  onDownloadDatabase: () => void;
+  onExportExcel: (filteredUnits: UnitStatusRecord[], filterLabel?: string) => void;
+  onExportPdf: (filteredUnits: UnitStatusRecord[], filterLabel?: string) => void;
+  onDownloadDatabase: (filteredUnits?: UnitStatusRecord[], filterLabel?: string) => void;
   onOpenImportModal: () => void;
 }
 
 export function UnitStatusPage({
   unitStatuses,
   canManage,
+  canAdd,
+  canEdit,
+  canDelete,
+  canExport,
+  canDownloadDb,
   onAddUnit,
   onEditUnit,
   onDeleteUnit,
@@ -46,10 +56,16 @@ export function UnitStatusPage({
   onDownloadDatabase,
   onOpenImportModal,
 }: UnitStatusPageProps) {
+  const allowAdd = canAdd ?? canManage;
+  const allowEdit = canEdit ?? canManage;
+  const allowDelete = canDelete ?? canManage;
+  const allowExport = canExport ?? canManage;
+  const allowDownloadDb = canDownloadDb ?? canManage;
+  const hasAnyTopAction = allowAdd || allowExport || allowDownloadDb;
   const [searchQuery, setSearchQuery] = useState('');
   const [regionFilter, setRegionFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | UnitStatusState>('ALL');
-  const [pageSize, setPageSize] = useState<number>(5);
+  const [pageSize, setPageSize] = useState<number>(50);
   const [page, setPage] = useState<number>(1);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -85,6 +101,14 @@ export function UnitStatusPage({
     });
   }, [sortedUnits, searchQuery, regionFilter, statusFilter]);
 
+  const activeFilterLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (regionFilter !== 'ALL') parts.push(`Wilayah: ${regionFilter}`);
+    if (statusFilter !== 'ALL') parts.push(`Status: ${statusFilter}`);
+    if (searchQuery.trim()) parts.push(`Cari: ${searchQuery.trim()}`);
+    return parts.join(' | ');
+  }, [regionFilter, statusFilter, searchQuery]);
+
   const summary = useMemo(() => {
     const running = filteredUnits.filter((u) => u.status === UnitStatusState.RUNNING).length;
     const shutdown = filteredUnits.filter((u) => u.status === UnitStatusState.SHUTDOWN).length;
@@ -118,75 +142,70 @@ export function UnitStatusPage({
           </div>
         </div>
 
-        {canManage ? (
+        {hasAnyTopAction ? (
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onExportExcel(filteredUnits)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              Export Excel
-            </button>
-            <button
-              type="button"
-              onClick={() => onExportPdf(filteredUnits)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              Export PDF
-            </button>
-            <button
-              type="button"
-              onClick={onDownloadDatabase}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Download DB
-            </button>
-            <button
-              type="button"
-              onClick={onOpenImportModal}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              Import Excel
-            </button>
-            <button
-              type="button"
-              onClick={onAddUnit}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-1.5 text-xs font-extrabold text-[#1554B5] shadow-xs transition hover:bg-[#EAF2FF]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Tambah Unit
-            </button>
+            {allowExport && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onExportExcel(filteredUnits, activeFilterLabel || undefined)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  Export Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportPdf(filteredUnits, activeFilterLabel || undefined)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Export PDF
+                </button>
+              </>
+            )}
+            {allowDownloadDb && (
+              <button
+                type="button"
+                onClick={() =>
+                  onDownloadDatabase(
+                    activeFilterLabel ? filteredUnits : undefined,
+                    activeFilterLabel || undefined
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download DB
+              </button>
+            )}
+            {allowAdd && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenImportModal}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/25"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Import Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={onAddUnit}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-1.5 text-xs font-extrabold text-[#1554B5] shadow-xs transition hover:bg-[#EAF2FF]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Tambah Unit
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-[11px] font-bold text-white">
             <Lock className="h-3.5 w-3.5" />
-            <span>Mode Lihat • Kelola &amp; Export khusus Supervisor / Manager</span>
+            <span>Mode Lihat • Otorisasi Kelola diatur di sheet team_members</span>
           </div>
         )}
-      </div>
-
-      {/* Summary 4 KPI Tiles */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-2xl border border-[#D5E2F4] bg-white p-3.5 shadow-2xs">
-          <p className="text-[11px] font-bold text-[#526684]">Total Unit</p>
-          <p className="mt-1 text-2xl font-extrabold text-[#162742]">{summary.total}</p>
-        </div>
-        <div className="rounded-2xl border border-[#A7F3D0] bg-[#ECFDF5]/80 p-3.5 shadow-2xs">
-          <p className="text-[11px] font-bold text-[#059669]">Running</p>
-          <p className="mt-1 text-2xl font-extrabold text-[#059669]">{summary.running}</p>
-        </div>
-        <div className="rounded-2xl border border-[#FECDD3] bg-[#FFF1F2]/80 p-3.5 shadow-2xs">
-          <p className="text-[11px] font-bold text-[#E11D48]">Shutdown</p>
-          <p className="mt-1 text-2xl font-extrabold text-[#E11D48]">{summary.shutdown}</p>
-        </div>
-        <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB]/80 p-3.5 shadow-2xs">
-          <p className="text-[11px] font-bold text-[#D97706]">Standby</p>
-          <p className="mt-1 text-2xl font-extrabold text-[#D97706]">{summary.standby}</p>
-        </div>
       </div>
 
       {/* Filters & Search */}
@@ -261,14 +280,14 @@ export function UnitStatusPage({
                 <th className="px-3.5 py-3">Status</th>
                 <th className="px-3.5 py-3">User</th>
                 <th className="px-3.5 py-3">Keterangan</th>
-                {canManage && <th className="px-3.5 py-3 text-right">Aksi</th>}
+                {(allowEdit || allowDelete) && <th className="px-3.5 py-3 text-right">Aksi</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EBF2FC]">
               {pagedUnits.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canManage ? 8 : 7}
+                    colSpan={allowEdit || allowDelete ? 8 : 7}
                     className="px-4 py-10 text-center text-xs text-[#526684]"
                   >
                     {unitStatuses.length === 0
@@ -308,9 +327,9 @@ export function UnitStatusPage({
                       <td className="max-w-xs px-3.5 py-2.5 text-[#526684]">
                         <span className="line-clamp-2">{unit.notes || '-'}</span>
                       </td>
-                      {canManage && (
+                      {(allowEdit || allowDelete) && (
                         <td className="px-3.5 py-2.5 text-right">
-                          {confirmDeleteId === unit.id ? (
+                          {allowDelete && confirmDeleteId === unit.id ? (
                             <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
@@ -338,24 +357,28 @@ export function UnitStatusPage({
                             </div>
                           ) : (
                             <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => onEditUnit(unit)}
-                                title={`Edit ${unit.unitNumber}`}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#D6E6FF] bg-[#EAF2FF] px-2.5 py-1 text-[11px] font-bold text-[#1554B5] hover:bg-[#D6E6FF]"
-                              >
-                                <Edit3 className="h-3 w-3" />
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(unit.id)}
-                                title={`Hapus ${unit.unitNumber}`}
-                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                                Hapus
-                              </button>
+                              {allowEdit && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditUnit(unit)}
+                                  title={`Edit ${unit.unitNumber}`}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[#D6E6FF] bg-[#EAF2FF] px-2.5 py-1 text-[11px] font-bold text-[#1554B5] hover:bg-[#D6E6FF]"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                  Edit
+                                </button>
+                              )}
+                              {allowDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(unit.id)}
+                                  title={`Hapus ${unit.unitNumber}`}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Hapus
+                                </button>
+                              )}
                             </div>
                           )}
                         </td>
@@ -384,7 +407,7 @@ export function UnitStatusPage({
                 <select
                   value={pageSize}
                   onChange={(e) => {
-                    setPageSize(Number(e.target.value) || 5);
+                    setPageSize(Number(e.target.value) || 50);
                     setPage(1);
                   }}
                   className="rounded-lg border border-[#D5E2F4] bg-white px-2 py-1 font-bold text-[#162742] focus:border-[#1554B5] focus:outline-none"
@@ -420,6 +443,26 @@ export function UnitStatusPage({
             </div>
           </div>
         )}
+      </div>
+
+      {/* Ringkasan 4 KPI Tiles — Paling Bawah */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-2xl border border-[#D5E2F4] bg-white p-3.5 shadow-2xs">
+          <p className="text-[11px] font-bold text-[#526684]">Total Unit</p>
+          <p className="mt-1 text-2xl font-extrabold text-[#162742] tabular-nums">{summary.total}</p>
+        </div>
+        <div className="rounded-2xl border border-[#A7F3D0] bg-[#ECFDF5]/80 p-3.5 shadow-2xs">
+          <p className="text-[11px] font-bold text-[#059669]">Running</p>
+          <p className="mt-1 text-2xl font-extrabold text-[#059669] tabular-nums">{summary.running}</p>
+        </div>
+        <div className="rounded-2xl border border-[#FECDD3] bg-[#FFF1F2]/80 p-3.5 shadow-2xs">
+          <p className="text-[11px] font-bold text-[#E11D48]">Shutdown</p>
+          <p className="mt-1 text-2xl font-extrabold text-[#E11D48] tabular-nums">{summary.shutdown}</p>
+        </div>
+        <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB]/80 p-3.5 shadow-2xs">
+          <p className="text-[11px] font-bold text-[#D97706]">Standby</p>
+          <p className="mt-1 text-2xl font-extrabold text-[#D97706] tabular-nums">{summary.standby}</p>
+        </div>
       </div>
     </div>
   );

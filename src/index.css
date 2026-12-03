@@ -73,3 +73,16 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes briefingShimmer {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-18deg);
+  }
+}
+
+.animate-briefing-shimmer {
+  animation: briefingShimmer 4.5s ease-in-out infinite;
+}

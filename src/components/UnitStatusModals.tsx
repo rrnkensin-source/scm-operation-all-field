@@ -1,10 +1,13 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
+  CheckSquare,
   Download,
   FileSpreadsheet,
+  Filter,
   Loader2,
+  Square,
   Trash2,
   Upload,
   X,
@@ -24,6 +27,7 @@ import { getUnitStatusStyle } from './StatusStyles';
 interface UnitStatusFormModalProps {
   existingUnit?: UnitStatusRecord | null;
   nextOrder: number;
+  regionOptions?: string[];
   canEdit: boolean;
   isSubmitting: boolean;
   onSubmit: (payload: {
@@ -42,6 +46,7 @@ interface UnitStatusFormModalProps {
 export function UnitStatusFormModal({
   existingUnit,
   nextOrder,
+  regionOptions,
   canEdit,
   isSubmitting,
   onSubmit,
@@ -49,8 +54,10 @@ export function UnitStatusFormModal({
   onClose,
 }: UnitStatusFormModalProps) {
   const isEdit = Boolean(existingUnit);
-  const initialRegion = existingUnit?.region || REGION_OPTIONS[0];
-  const isStandardRegion = (REGION_OPTIONS as readonly string[]).includes(initialRegion);
+  const resolvedRegionOptions =
+    regionOptions && regionOptions.length > 0 ? regionOptions : [...REGION_OPTIONS];
+  const initialRegion = existingUnit?.region || resolvedRegionOptions[0] || REGION_OPTIONS[0];
+  const isStandardRegion = resolvedRegionOptions.includes(initialRegion);
 
   const [unitOrder, setUnitOrder] = useState(String(existingUnit?.unitOrder ?? nextOrder));
   const [unitNumber, setUnitNumber] = useState(existingUnit?.unitNumber || '');
@@ -167,7 +174,7 @@ export function UnitStatusFormModal({
                 onChange={(e) => setRegionSelect(e.target.value)}
                 className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm font-semibold text-[#162742] focus:border-[#2573E8] focus:outline-none disabled:bg-slate-50"
               >
-                {REGION_OPTIONS.map((reg) => (
+                {resolvedRegionOptions.map((reg) => (
                   <option key={reg} value={reg}>
                     {reg}
                   </option>
@@ -309,7 +316,8 @@ export function UnitStatusFormModal({
 }
 
 interface UnitStatusImportModalProps {
-  onDownloadDatabase: () => void;
+  unitStatuses?: UnitStatusRecord[];
+  onDownloadDatabase: (filteredUnits?: UnitStatusRecord[], filterLabel?: string) => void;
   onImportRows: (
     rows: ExcelImportUnitStatusRow[],
     onProgress: (p: UnitImportBatchProgress) => void
@@ -317,16 +325,96 @@ interface UnitStatusImportModalProps {
   onClose: () => void;
 }
 
+function toggleUnitFilterValue(list: string[], value: string): string[] {
+  const key = value.trim().toLowerCase();
+  const exists = list.some((item) => item.trim().toLowerCase() === key);
+  return exists ? list.filter((item) => item.trim().toLowerCase() !== key) : [...list, value];
+}
+
 export function UnitStatusImportModal({
+  unitStatuses = [],
   onDownloadDatabase,
   onImportRows,
   onClose,
 }: UnitStatusImportModalProps) {
   const [fileName, setFileName] = useState('');
   const [parsedRows, setParsedRows] = useState<ExcelImportUnitStatusRow[]>([]);
+  const [downloadRegions, setDownloadRegions] = useState<string[]>([]);
+  const [downloadLocations, setDownloadLocations] = useState<string[]>([]);
+  const [downloadUsers, setDownloadUsers] = useState<string[]>([]);
+  const [importRegions, setImportRegions] = useState<string[]>([]);
+  const [importLocations, setImportLocations] = useState<string[]>([]);
+  const [importUsers, setImportUsers] = useState<string[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [progress, setProgress] = useState<UnitImportBatchProgress | null>(null);
+
+  const availableRegions = useMemo(
+    () =>
+      Array.from(new Set(unitStatuses.map((u) => (u.region || '').trim()).filter(Boolean))).sort(
+        (a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' })
+      ),
+    [unitStatuses]
+  );
+  const availableLocations = useMemo(
+    () =>
+      Array.from(new Set(unitStatuses.map((u) => (u.location || '').trim()).filter(Boolean))).sort(
+        (a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' })
+      ),
+    [unitStatuses]
+  );
+  const availableUsers = useMemo(
+    () =>
+      Array.from(new Set(unitStatuses.map((u) => (u.unitUser || '').trim()).filter(Boolean))).sort(
+        (a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' })
+      ),
+    [unitStatuses]
+  );
+
+  const filteredDownloadUnits = useMemo(() => {
+    const rSet = new Set(downloadRegions.map((v) => v.trim().toLowerCase()));
+    const lSet = new Set(downloadLocations.map((v) => v.trim().toLowerCase()));
+    const uSet = new Set(downloadUsers.map((v) => v.trim().toLowerCase()));
+    return unitStatuses.filter((u) => {
+      if (rSet.size > 0 && !rSet.has((u.region || '').trim().toLowerCase())) return false;
+      if (lSet.size > 0 && !lSet.has((u.location || '').trim().toLowerCase())) return false;
+      if (uSet.size > 0 && !uSet.has((u.unitUser || '').trim().toLowerCase())) return false;
+      return true;
+    });
+  }, [unitStatuses, downloadRegions, downloadLocations, downloadUsers]);
+
+  const downloadFilterLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (downloadRegions.length > 0) parts.push(`Wilayah: ${downloadRegions.join(', ')}`);
+    if (downloadLocations.length > 0) parts.push(`Lokasi: ${downloadLocations.join(', ')}`);
+    if (downloadUsers.length > 0) parts.push(`User: ${downloadUsers.join(', ')}`);
+    return parts.join(' | ');
+  }, [downloadRegions, downloadLocations, downloadUsers]);
+
+  const uniqueParsedRegions = useMemo(
+    () => Array.from(new Set(parsedRows.map((r) => r.region.trim()).filter(Boolean))),
+    [parsedRows]
+  );
+  const uniqueParsedLocations = useMemo(
+    () => Array.from(new Set(parsedRows.map((r) => r.location.trim()).filter(Boolean))),
+    [parsedRows]
+  );
+  const uniqueParsedUsers = useMemo(
+    () => Array.from(new Set(parsedRows.map((r) => r.unitUser.trim()).filter(Boolean))),
+    [parsedRows]
+  );
+
+  const filteredParsedRows = useMemo(() => {
+    const rSet = new Set(importRegions.map((v) => v.trim().toLowerCase()));
+    const lSet = new Set(importLocations.map((v) => v.trim().toLowerCase()));
+    const uSet = new Set(importUsers.map((v) => v.trim().toLowerCase()));
+    return parsedRows.filter((r) => {
+      if (rSet.size > 0 && !rSet.has(r.region.trim().toLowerCase())) return false;
+      if (lSet.size > 0 && !lSet.has(r.location.trim().toLowerCase())) return false;
+      if (uSet.size > 0 && !uSet.has(r.unitUser.trim().toLowerCase())) return false;
+      return true;
+    });
+  }, [parsedRows, importRegions, importLocations, importUsers]);
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -334,6 +422,9 @@ export function UnitStatusImportModal({
     setFileName(file.name);
     setParseError(null);
     setParsedRows([]);
+    setImportRegions(downloadRegions);
+    setImportLocations(downloadLocations);
+    setImportUsers(downloadUsers);
     try {
       const rows = await parseUnitStatusesExcel(file);
       if (rows.length === 0) {
@@ -347,11 +438,11 @@ export function UnitStatusImportModal({
   };
 
   const handleConfirmImport = async () => {
-    if (parsedRows.length === 0 || isImporting) return;
+    if (filteredParsedRows.length === 0 || isImporting) return;
     setIsImporting(true);
     setParseError(null);
     try {
-      await onImportRows(parsedRows, setProgress);
+      await onImportRows(filteredParsedRows, setProgress);
       onClose();
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'Gagal import data Status Unit.');
@@ -373,7 +464,7 @@ export function UnitStatusImportModal({
                 Import Database Excel Status Unit
               </h3>
               <p className="text-xs text-[#526684]">
-                Download Database Excel, edit data di Excel, lalu upload kembali untuk sinkronisasi otomatis.
+                Pilih filter Wilayah, Lokasi, atau User sebelum download database &amp; sebelum import.
               </p>
             </div>
           </div>
@@ -386,21 +477,120 @@ export function UnitStatusImportModal({
           </button>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#BFD5F8] bg-[#EEF5FF] p-3.5">
-          <div className="text-xs text-[#162742]">
-            <p className="font-extrabold">1. Download Template / Database Status Unit</p>
-            <p className="text-[11px] text-[#526684]">
-              Kolom: No. Urut, Nomor Unit, Lokasi, Wilayah, Status, User, Keterangan.
-            </p>
+        <div className="mt-4 space-y-2.5 rounded-2xl border border-[#BFD5F8] bg-[#EEF5FF] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-[#162742]">
+              <p className="font-extrabold">1. Download Template / Database Status Unit</p>
+              <p className="text-[11px] text-[#526684]">
+                Kolom: No. Urut, Nomor Unit, Lokasi, Wilayah, Status, User, Keterangan.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onDownloadDatabase(
+                  downloadFilterLabel ? filteredDownloadUnits : undefined,
+                  downloadFilterLabel || undefined
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1554B5] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#2573E8]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>
+                Download Database{' '}
+                {downloadFilterLabel ? `(${filteredDownloadUnits.length} unit)` : '(Semua)'}
+              </span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onDownloadDatabase}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1554B5] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#2573E8]"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Download Database</span>
-          </button>
+
+          {(availableRegions.length > 0 ||
+            availableLocations.length > 0 ||
+            availableUsers.length > 0) && (
+            <div className="space-y-2 rounded-xl border border-[#D5E2F4] bg-white p-2.5">
+              <div className="flex items-center gap-1 text-[11px] font-extrabold text-[#162742]">
+                <Filter className="h-3 w-3 text-[#1554B5]" />
+                <span>Filter Download Database</span>
+              </div>
+              {availableRegions.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {availableRegions.map((reg) => {
+                    const active = downloadRegions.some(
+                      (v) => v.trim().toLowerCase() === reg.trim().toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={reg}
+                        type="button"
+                        onClick={() =>
+                          setDownloadRegions((prev) => toggleUnitFilterValue(prev, reg))
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                          active
+                            ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                            : 'border-slate-200 bg-slate-50 text-[#162742]'
+                        }`}
+                      >
+                        {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                        <span>Wilayah: {reg}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {availableLocations.length > 0 && (
+                <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                  {availableLocations.map((loc) => {
+                    const active = downloadLocations.some(
+                      (v) => v.trim().toLowerCase() === loc.trim().toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={loc}
+                        type="button"
+                        onClick={() =>
+                          setDownloadLocations((prev) => toggleUnitFilterValue(prev, loc))
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                          active
+                            ? 'border-emerald-600 bg-emerald-600 text-white'
+                            : 'border-slate-200 bg-slate-50 text-[#162742]'
+                        }`}
+                      >
+                        {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                        <span>{loc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {availableUsers.length > 0 && (
+                <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                  {availableUsers.map((usr) => {
+                    const active = downloadUsers.some(
+                      (v) => v.trim().toLowerCase() === usr.trim().toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={usr}
+                        type="button"
+                        onClick={() =>
+                          setDownloadUsers((prev) => toggleUnitFilterValue(prev, usr))
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                          active
+                            ? 'border-[#0E9F8B] bg-[#0E9F8B] text-white'
+                            : 'border-slate-200 bg-slate-50 text-[#162742]'
+                        }`}
+                      >
+                        {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                        <span>User: {usr}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="mt-3">
@@ -431,10 +621,100 @@ export function UnitStatusImportModal({
         )}
 
         {parsedRows.length > 0 && (
-          <div className="mt-4">
-            <div className="mb-2 flex items-center justify-between text-xs font-bold text-[#162742]">
-              <span>Pratinjau Data ({parsedRows.length} baris siap di-import)</span>
-              {parsedRows.length > 15 && (
+          <div className="mt-4 space-y-2">
+            {(uniqueParsedRegions.length > 1 ||
+              uniqueParsedLocations.length > 1 ||
+              uniqueParsedUsers.length > 1) && (
+              <div className="space-y-1.5 rounded-xl border border-[#D5E2F4] bg-[#F8FAFD] p-2.5">
+                <div className="text-[11px] font-extrabold text-[#162742]">
+                  Filter Baris yang Akan Di-Import ({filteredParsedRows.length} dari {parsedRows.length})
+                </div>
+                {uniqueParsedRegions.length > 1 && (
+                  <div className="flex flex-wrap gap-1">
+                    {uniqueParsedRegions.map((reg) => {
+                      const active = importRegions.some(
+                        (v) => v.trim().toLowerCase() === reg.trim().toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={reg}
+                          type="button"
+                          onClick={() =>
+                            setImportRegions((prev) => toggleUnitFilterValue(prev, reg))
+                          }
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                            active
+                              ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                              : 'border-slate-200 bg-white text-[#162742]'
+                          }`}
+                        >
+                          {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                          <span>{reg}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {uniqueParsedLocations.length > 1 && (
+                  <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                    {uniqueParsedLocations.map((loc) => {
+                      const active = importLocations.some(
+                        (v) => v.trim().toLowerCase() === loc.trim().toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={loc}
+                          type="button"
+                          onClick={() =>
+                            setImportLocations((prev) => toggleUnitFilterValue(prev, loc))
+                          }
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                            active
+                              ? 'border-emerald-600 bg-emerald-600 text-white'
+                              : 'border-slate-200 bg-white text-[#162742]'
+                          }`}
+                        >
+                          {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                          <span>{loc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {uniqueParsedUsers.length > 1 && (
+                  <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                    {uniqueParsedUsers.map((usr) => {
+                      const active = importUsers.some(
+                        (v) => v.trim().toLowerCase() === usr.trim().toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={usr}
+                          type="button"
+                          onClick={() =>
+                            setImportUsers((prev) => toggleUnitFilterValue(prev, usr))
+                          }
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                            active
+                              ? 'border-[#0E9F8B] bg-[#0E9F8B] text-white'
+                              : 'border-slate-200 bg-white text-[#162742]'
+                          }`}
+                        >
+                          {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                          <span>{usr}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between text-xs font-bold text-[#162742]">
+              <span>
+                Pratinjau Data ({filteredParsedRows.length} dari {parsedRows.length} baris siap di-import)
+              </span>
+              {filteredParsedRows.length > 15 && (
                 <span className="text-[11px] font-medium text-[#526684]">
                   Menampilkan 15 baris pertama
                 </span>
@@ -453,7 +733,7 @@ export function UnitStatusImportModal({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EBF2FC]">
-                  {parsedRows.slice(0, 15).map((r, i) => (
+                  {filteredParsedRows.slice(0, 15).map((r, i) => (
                     <tr key={`${r.unitNumber}_${i}`} className="bg-white">
                       <td className="px-2.5 py-1.5 font-mono font-bold text-[#1554B5]">{r.unitOrder}</td>
                       <td className="px-2.5 py-1.5 font-bold text-[#162742]">{r.unitNumber}</td>
@@ -496,12 +776,12 @@ export function UnitStatusImportModal({
           </button>
           <button
             type="button"
-            disabled={parsedRows.length === 0 || isImporting}
+            disabled={filteredParsedRows.length === 0 || isImporting}
             onClick={handleConfirmImport}
             className="inline-flex items-center gap-2 rounded-xl bg-[#059669] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
           >
             {isImporting && <Loader2 className="h-4 w-4 animate-spin" />}
-            <span>Import ke Google Sheets ({parsedRows.length})</span>
+            <span>Import ke Google Sheets ({filteredParsedRows.length})</span>
           </button>
         </div>
       </div>

@@ -1,12 +1,26 @@
 import { useState, type FormEvent } from 'react';
-import { Building2, Check, Loader2, Plus, Trash2, X } from 'lucide-react';
 import {
+  AtSign,
+  Building2,
+  Check,
+  Clock,
+  Loader2,
+  MapPin,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  defaultPermissionsForRole,
   EiSeedDefaults,
+  formatTeamTimestampDisplay,
   formatWorkPlacementList,
-  MAX_WORK_PLACEMENTS_PER_USER,
   normalizeWorkPlacement,
   parseWorkPlacementList,
+  resolveUserPermissions,
   type TeamMember,
+  type UserAuthorizationFlags,
   type WorkPlacement,
 } from '../models/eiModels';
 
@@ -15,7 +29,10 @@ interface TeamMemberModalProps {
   availableRoles: string[];
   workPlacements: WorkPlacement[];
   placementNames: string[];
+  regionOptions?: string[];
   canEdit?: boolean;
+  canDelete?: boolean;
+  canEditAuthorizations?: boolean;
   canManagePlacements?: boolean;
   restrictedPlacement?: string | null;
   isSubmitting: boolean;
@@ -25,10 +42,13 @@ interface TeamMemberModalProps {
   onDeleteWorkPlacement: (placementId: string, placementName: string) => Promise<void>;
   onSubmit: (payload: {
     name: string;
+    email?: string;
     role: string;
+    region: string;
     specialty: string;
     whatsappNumber: string;
     workPlacement: string;
+    permissions: UserAuthorizationFlags;
   }) => Promise<void>;
   onDelete?: () => Promise<void>;
 }
@@ -38,7 +58,10 @@ export function TeamMemberModal({
   availableRoles,
   workPlacements,
   placementNames,
+  regionOptions,
   canEdit = true,
+  canDelete = canEdit,
+  canEditAuthorizations = false,
   canManagePlacements = false,
   restrictedPlacement = null,
   isSubmitting,
@@ -50,7 +73,8 @@ export function TeamMemberModal({
   onDelete,
 }: TeamMemberModalProps) {
   const isEditMode = Boolean(existingMember);
-  const isLocked = isEditMode ? !canEdit : !canEdit;
+  const isLocked = !canEdit;
+  const authLocked = isLocked || !canEditAuthorizations;
   const roleList = Array.from(
     new Set([
       ...(existingMember?.role ? [existingMember.role] : []),
@@ -60,22 +84,36 @@ export function TeamMemberModal({
   );
 
   const existingPlacementList = parseWorkPlacementList(existingMember?.workPlacement);
+  const basePlacementSource =
+    placementNames.length > 0
+      ? placementNames
+      : EiSeedDefaults.defaultWorkPlacements.map((p) => p.name);
   const allPlacementOptions = Array.from(
     new Set(
       [
         ...existingPlacementList,
         ...(restrictedPlacement ? parseWorkPlacementList(restrictedPlacement) : []),
-        ...placementNames,
-        ...EiSeedDefaults.defaultWorkPlacements.map((p) => p.name),
+        ...basePlacementSource,
       ]
         .map((p) => normalizeWorkPlacement(p))
         .filter(Boolean)
     )
   );
 
+  const resolvedRegionOptions = Array.from(
+    new Set([
+      ...(existingMember?.region?.trim() ? [existingMember.region.trim()] : []),
+      ...(regionOptions && regionOptions.length > 0 ? regionOptions : EiSeedDefaults.regionOptions),
+    ])
+  );
+
   const [name, setName] = useState(existingMember?.name || '');
+  const [email, setEmail] = useState(existingMember?.email || '');
   const [selectedRole, setSelectedRole] = useState(
     existingMember?.role?.trim() || roleList[0] || EiSeedDefaults.DEFAULT_JOB_TITLE
+  );
+  const [selectedRegion, setSelectedRegion] = useState(
+    existingMember?.region?.trim() || resolvedRegionOptions[0] || EiSeedDefaults.DEFAULT_REGION
   );
   const [selectedWorkPlacements, setSelectedWorkPlacements] = useState<string[]>(() => {
     if (existingPlacementList.length > 0) return existingPlacementList;
@@ -87,6 +125,12 @@ export function TeamMemberModal({
   });
   const [specialty, setSpecialty] = useState(existingMember?.specialty || '');
   const [whatsappNumber, setWhatsappNumber] = useState(existingMember?.whatsappNumber || '');
+  const initialRole = existingMember?.role?.trim() || roleList[0] || EiSeedDefaults.DEFAULT_JOB_TITLE;
+  const [permissions, setPermissions] = useState<UserAuthorizationFlags>(() =>
+    existingMember
+      ? resolveUserPermissions(existingMember, existingMember.role)
+      : defaultPermissionsForRole(initialRole)
+  );
   const [showCustomRoleInput, setShowCustomRoleInput] = useState(false);
   const [customRoleDraft, setCustomRoleDraft] = useState('');
   const [showAddPlacementInput, setShowAddPlacementInput] = useState(false);
@@ -108,10 +152,6 @@ export function TeamMemberModal({
       setError(null);
       return;
     }
-    if (selectedWorkPlacements.length >= MAX_WORK_PLACEMENTS_PER_USER) {
-      setError(`Maksimal ${MAX_WORK_PLACEMENTS_PER_USER} lokasi Penempatan Kerja dapat dipilih.`);
-      return;
-    }
     setSelectedWorkPlacements((prev) => [...prev, clean]);
     setError(null);
   };
@@ -121,6 +161,9 @@ export function TeamMemberModal({
     if (!clean) return;
     onAddCustomRole(clean);
     setSelectedRole(clean);
+    if (!isEditMode && !canEditAuthorizations) {
+      setPermissions(defaultPermissionsForRole(clean));
+    }
     setCustomRoleDraft('');
     setShowCustomRoleInput(false);
   };
@@ -134,7 +177,7 @@ export function TeamMemberModal({
       const created = await onAddWorkPlacement(clean, '');
       setSelectedWorkPlacements((prev) => {
         const exists = prev.some((p) => p.toLowerCase() === created.name.toLowerCase());
-        if (exists || prev.length >= MAX_WORK_PLACEMENTS_PER_USER) return prev;
+        if (exists) return prev;
         return [...prev, created.name];
       });
       setNewPlacementDraft('');
@@ -173,16 +216,19 @@ export function TeamMemberModal({
     }
     const formattedPlacements = formatWorkPlacementList(selectedWorkPlacements);
     if (!formattedPlacements) {
-      setError(`Pilih minimal 1 lokasi Penempatan Kerja (maksimal ${MAX_WORK_PLACEMENTS_PER_USER} lokasi).`);
+      setError('Pilih minimal 1 lokasi Penempatan Kerja.');
       return;
     }
     setError(null);
     await onSubmit({
       name: name.trim(),
+      email: email.trim().toLowerCase(),
       role: selectedRole.trim(),
+      region: selectedRegion.trim() || EiSeedDefaults.DEFAULT_REGION,
       specialty: specialty.trim(),
       whatsappNumber: whatsappNumber.trim(),
       workPlacement: formattedPlacements,
+      permissions,
     });
   };
 
@@ -198,8 +244,18 @@ export function TeamMemberModal({
               {isEditMode ? 'Edit Anggota Team' : 'Tambah Anggota Team'}
             </h3>
             <p className="text-xs text-[#526684]">
-              Atur nama, jabatan, dan hingga {MAX_WORK_PLACEMENTS_PER_USER} lokasi penempatan kerja personel.
+              Atur nama, jabatan, dan penempatan kerja personel (bisa pilih 1, 12+, atau semua lokasi).
             </p>
+            {existingMember && (
+              <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg bg-[#EAF2FF] px-2.5 py-1 text-[11px] font-semibold text-[#1554B5]">
+                <Clock className="h-3 w-3 shrink-0" />
+                Tersimpan:{' '}
+                {formatTeamTimestampDisplay(
+                  existingMember.lastTime,
+                  existingMember.updatedAt || existingMember.createdAt
+                )}
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -228,27 +284,71 @@ export function TeamMemberModal({
           </div>
 
           <div>
+            <label className="mb-1 flex items-center gap-1.5 text-xs font-bold text-[#162742]">
+              <AtSign className="h-3.5 w-3.5 text-[#1554B5]" />
+              <span>Email Akun Google (Sinkronisasi Otomatis)</span>
+            </label>
+            <input
+              type="email"
+              maxLength={120}
+              disabled={isLocked}
+              value={email}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                setError(null);
+              }}
+              placeholder="contoh: personel@gmail.com (sinkron otomatis saat login)"
+              className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm text-[#162742] focus:border-[#2573E8] focus:outline-none disabled:bg-slate-50"
+            />
+          </div>
+
+          <div>
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-xs font-bold text-[#162742]">
                 <Building2 className="h-3.5 w-3.5 text-[#1554B5]" />
                 <span>Penempatan Kerja</span>
-                <span className="rounded-full bg-[#EAF2FF] px-2 py-0.5 text-[10px] font-extrabold text-[#1554B5]">
-                  {selectedWorkPlacements.length}/{MAX_WORK_PLACEMENTS_PER_USER} Lokasi
+                <span className="rounded-md bg-[#EAF2FF] px-2 py-0.5 text-[10px] font-extrabold text-[#1554B5]">
+                  {selectedWorkPlacements.length} Lokasi Dipilih
                 </span>
               </label>
-              {canManagePlacements && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAddPlacementInput((prev) => !prev);
-                    setPlacementToDelete(null);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-full border border-[#D6E6FF] bg-[#EAF2FF] px-2.5 py-1 text-[11px] font-bold text-[#1554B5] hover:bg-[#D6E6FF]"
-                >
-                  <Plus className="h-3 w-3" />
-                  {showAddPlacementInput ? 'Tutup' : 'Penempatan'}
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {!isLocked && !(Boolean(restrictedPlacement) && !canManagePlacements) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedWorkPlacements(allPlacementOptions);
+                        setError(null);
+                      }}
+                      className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100"
+                    >
+                      Pilih Semua ({allPlacementOptions.length})
+                    </button>
+                    {selectedWorkPlacements.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedWorkPlacements([])}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-100"
+                      >
+                        Kosongkan
+                      </button>
+                    )}
+                  </>
+                )}
+                {canManagePlacements && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddPlacementInput((prev) => !prev);
+                      setPlacementToDelete(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#D6E6FF] bg-[#EAF2FF] px-2.5 py-1 text-[11px] font-bold text-[#1554B5] hover:bg-[#D6E6FF]"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {showAddPlacementInput ? 'Tutup' : 'Penempatan'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-1.5 rounded-xl border border-[#D5E2F4] bg-[#F8FAFD] p-2.5">
@@ -370,7 +470,13 @@ export function TeamMemberModal({
             <select
               value={selectedRole}
               disabled={isLocked}
-              onChange={(e) => setSelectedRole(e.target.value)}
+              onChange={(e) => {
+                const nextRole = e.target.value;
+                setSelectedRole(nextRole);
+                if (!isEditMode && !canEditAuthorizations) {
+                  setPermissions(defaultPermissionsForRole(nextRole));
+                }
+              }}
               className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm text-[#162742] focus:border-[#2573E8] focus:outline-none disabled:bg-slate-50"
             >
               {roleList.map((roleOpt) => (
@@ -399,6 +505,25 @@ export function TeamMemberModal({
                 </button>
               </div>
             )}
+          </div>
+
+          <div>
+            <label className="mb-1 flex items-center gap-1.5 text-xs font-bold text-[#162742]">
+              <MapPin className="h-3.5 w-3.5 text-[#1554B5]" />
+              <span>Wilayah Operasional</span>
+            </label>
+            <select
+              value={selectedRegion}
+              disabled={isLocked}
+              onChange={(e) => setSelectedRegion(e.target.value)}
+              className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm text-[#162742] focus:border-[#2573E8] focus:outline-none disabled:bg-slate-50"
+            >
+              {resolvedRegionOptions.map((reg) => (
+                <option key={reg} value={reg}>
+                  {reg}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div>
@@ -431,6 +556,69 @@ export function TeamMemberModal({
             />
           </div>
 
+          {/* Granular Authorization Permissions stored in team_members sheet */}
+          <div className="rounded-2xl border border-[#D5E2F4] bg-[#F8FAFD] p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#162742]">
+                <ShieldCheck className="h-4 w-4 text-[#1554B5]" />
+                <span>Otorisasi Akses (Sheet team_members)</span>
+              </div>
+              {!authLocked && (
+                <button
+                  type="button"
+                  onClick={() => setPermissions(defaultPermissionsForRole(selectedRole))}
+                  className="rounded-lg border border-[#D6E6FF] bg-white px-2.5 py-1 text-[10px] font-bold text-[#1554B5] hover:bg-[#EAF2FF]"
+                >
+                  Ikuti Default Jabatan
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {(
+                [
+                  { key: 'canAdd', label: 'Tambah Data' },
+                  { key: 'canEdit', label: 'Edit Data' },
+                  { key: 'canDelete', label: 'Hapus Data' },
+                  { key: 'canDownloadDb', label: 'Download Database' },
+                  { key: 'canExportDb', label: 'Export Database' },
+                  { key: 'canDownloadReport', label: 'Download Laporan' },
+                ] as const
+              ).map((perm) => {
+                const checked = permissions[perm.key];
+                return (
+                  <label
+                    key={perm.key}
+                    className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-[11px] font-bold transition ${
+                      checked
+                        ? 'border-[#1554B5] bg-[#EAF2FF] text-[#1554B5]'
+                        : 'border-[#D5E2F4] bg-white text-[#526684]'
+                    } ${authLocked ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={authLocked}
+                      checked={checked}
+                      onChange={(e) => {
+                        if (authLocked) return;
+                        setPermissions((prev) => ({
+                          ...prev,
+                          [perm.key]: e.target.checked,
+                        }));
+                      }}
+                      className="h-3.5 w-3.5 accent-[#1554B5]"
+                    />
+                    <span>{perm.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+            {!canEditAuthorizations && !isLocked && (
+              <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800">
+                Hanya Ass. Manager, Manager, General Manager, dan Direktur yang dapat mengubah Otorisasi Akses.
+              </p>
+            )}
+          </div>
+
           {error && (
             <p className="rounded-xl border border-[#FECDD3] bg-[#FFF1F2] px-3 py-2 text-xs font-semibold text-[#E11D48]">
               {error}
@@ -444,7 +632,7 @@ export function TeamMemberModal({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EBF2FC] pt-3">
-            {isEditMode && canEdit && onDelete ? (
+            {isEditMode && canDelete && onDelete ? (
               confirmDelete ? (
                 <div className="flex items-center gap-2">
                   <button

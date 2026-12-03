@@ -180,6 +180,7 @@ export type RegionOption = (typeof REGION_OPTIONS)[number];
 
 export interface WorkspaceProfile {
   userId: string;
+  email?: string;
   displayName: string;
   jobTitle: string;
   region?: string;
@@ -203,19 +204,62 @@ export interface WorkPlacement {
   updatedAt?: SheetTimestamp;
 }
 
-export interface TeamMember {
+export interface RegionItem {
   id: string;
   workspaceId: string;
   userId: string;
   name: string;
+  description: string;
+  sortOrder: number;
+  createdAt?: SheetTimestamp;
+  updatedAt?: SheetTimestamp;
+}
+
+export interface TeamMember {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  email?: string;
+  name: string;
   role: string;
+  region?: string;
   specialty: string;
   whatsappNumber: string;
   workPlacement?: string;
+  canAdd?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
+  canDownloadDb?: boolean;
+  canExportDb?: boolean;
+  canDownloadReport?: boolean;
   status: string;
   workNote: string;
   lastTime: string;
   sortOrder: number;
+  createdAt?: SheetTimestamp;
+  updatedAt?: SheetTimestamp;
+}
+
+export interface UserAuthorizationFlags {
+  canAdd: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  canDownloadDb: boolean;
+  canExportDb: boolean;
+  canDownloadReport: boolean;
+}
+
+export interface PersonnelNote {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  senderName: string;
+  recipientName: string;
+  unfinishedWork: string;
+  neededItems: string;
+  issueDescription: string;
+  workPlacement?: string;
+  status: 'OPEN' | 'DONE';
   createdAt?: SheetTimestamp;
   updatedAt?: SheetTimestamp;
 }
@@ -428,6 +472,10 @@ export const EiSeedDefaults = {
   DEFAULT_REGION: 'Sumatera',
   DEFAULT_WORK_PLACEMENT: 'Head Office',
   regionOptions: [...REGION_OPTIONS],
+  defaultRegions: REGION_OPTIONS.map((name) => ({
+    name,
+    description: `Wilayah Operasional ${name}`,
+  })),
   jobTitleOptions: [
     'General Manager',
     'Direktur',
@@ -528,18 +576,37 @@ export const EiSeedDefaults = {
   ],
 };
 
-export const MAX_WORK_PLACEMENTS_PER_USER = 3;
-
 export const FULL_ACCESS_WORK_PLACEMENTS = ['head office', 'workshop gunung putri'] as const;
+export const ALL_WORK_PLACEMENTS_LABEL = 'Semua Penempatan Kerja';
+
+const ALL_PLACEMENT_KEYWORDS = new Set([
+  'semua penempatan kerja',
+  'semua penempatan',
+  'umum / semua penempatan',
+  'semua field',
+  'semua lokasi',
+  'semua',
+  'all',
+  'all field',
+  'all fields',
+  'all placements',
+  'umum',
+]);
 
 export function normalizeWorkPlacement(raw?: string | null): string {
   return (raw || '').trim().replace(/\s+/g, ' ');
 }
 
+export function isAllPlacementValue(raw?: string | null): boolean {
+  const clean = normalizeWorkPlacement(raw).toLowerCase();
+  if (!clean) return false;
+  return ALL_PLACEMENT_KEYWORDS.has(clean);
+}
+
 export function parseWorkPlacementList(raw?: string | null): string[] {
   if (!raw) return [];
   const parts = raw
-    .split(',')
+    .split(/[,;\n|]+/)
     .map((p) => normalizeWorkPlacement(p))
     .filter(Boolean);
   const seen = new Set<string>();
@@ -550,7 +617,6 @@ export function parseWorkPlacementList(raw?: string | null): string[] {
       seen.add(key);
       unique.push(part);
     }
-    if (unique.length >= MAX_WORK_PLACEMENTS_PER_USER) break;
   }
   return unique;
 }
@@ -566,14 +632,17 @@ export function formatWorkPlacementList(list: string[]): string {
       seen.add(key);
       unique.push(clean);
     }
-    if (unique.length >= MAX_WORK_PLACEMENTS_PER_USER) break;
   }
   return unique.join(', ');
 }
 
 export function hasAllPlacementAccess(workPlacement?: string | null): boolean {
   const list = parseWorkPlacementList(workPlacement);
-  return list.some((wp) => (FULL_ACCESS_WORK_PLACEMENTS as readonly string[]).includes(wp.toLowerCase()));
+  return list.some(
+    (wp) =>
+      (FULL_ACCESS_WORK_PLACEMENTS as readonly string[]).includes(wp.toLowerCase()) ||
+      isAllPlacementValue(wp)
+  );
 }
 
 export function placementsIntersect(
@@ -583,6 +652,8 @@ export function placementsIntersect(
   const userList = parseWorkPlacementList(userPlacement).map((p) => p.toLowerCase());
   const recordList = parseWorkPlacementList(recordPlacement).map((p) => p.toLowerCase());
   if (userList.length === 0 || recordList.length === 0) return false;
+  if (recordList.some((r) => isAllPlacementValue(r))) return true;
+  if (hasAllPlacementAccess(userPlacement)) return true;
   return recordList.some((r) => userList.includes(r));
 }
 
@@ -606,6 +677,45 @@ export function isManagementRole(jobTitle?: string | null): boolean {
   );
 }
 
+export function canEditTeamAuthorizations(jobTitle?: string | null): boolean {
+  const clean = (jobTitle || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!clean) return false;
+  if (
+    clean.includes('supervisor') ||
+    clean === 'spv' ||
+    clean.includes('admin') ||
+    clean.includes('leader') ||
+    clean.includes('teknisi') ||
+    clean.includes('operator') ||
+    clean.includes('driver') ||
+    clean.includes('senior manager') ||
+    clean.includes('sr. manager') ||
+    clean.includes('sr manager')
+  ) {
+    return false;
+  }
+  return (
+    clean === 'ass. manager' ||
+    clean === 'ass manager' ||
+    clean === 'asst. manager' ||
+    clean === 'asst manager' ||
+    clean === 'assistant manager' ||
+    clean === 'asisten manager' ||
+    clean === 'manager' ||
+    clean === 'general manager' ||
+    clean === 'gm' ||
+    clean === 'direktur' ||
+    clean === 'director' ||
+    clean.includes('ass. manager') ||
+    clean.includes('ass manager') ||
+    clean.includes('asst. manager') ||
+    clean.includes('asst manager') ||
+    clean.includes('general manager') ||
+    clean.includes('direktur') ||
+    /\bmanager\b/.test(clean)
+  );
+}
+
 export function canManageWorkPlacements(jobTitle?: string | null): boolean {
   return isManagementRole(jobTitle);
 }
@@ -616,6 +726,18 @@ export function canManageAllData(jobTitle?: string | null): boolean {
 
 export function canImportOrExportDatabase(jobTitle?: string | null): boolean {
   return isManagementRole(jobTitle);
+}
+
+export function canExportOrDownloadInventoryDatabase(jobTitle?: string | null): boolean {
+  if (isManagementRole(jobTitle)) return true;
+  const clean = (jobTitle || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return clean.includes('teknisi');
+}
+
+export function canManageInventoryDestinations(jobTitle?: string | null): boolean {
+  if (isManagementRole(jobTitle)) return true;
+  const clean = (jobTitle || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return clean.includes('teknisi');
 }
 
 export function canManageInventoryCatalog(jobTitle?: string | null): boolean {
@@ -649,6 +771,45 @@ export function canEditInventoryStockAndTx(jobTitle?: string | null): boolean {
 
 export function canEditOrDeleteData(jobTitle?: string | null): boolean {
   return isManagementRole(jobTitle);
+}
+
+export function defaultPermissionsForRole(jobTitle?: string | null): UserAuthorizationFlags {
+  const isMgr = isManagementRole(jobTitle);
+  const canField = canEditActivityData(jobTitle);
+  const canInv = canEditInventoryStockAndTx(jobTitle);
+  const canExportInv = canExportOrDownloadInventoryDatabase(jobTitle);
+  return {
+    canAdd: isMgr || canField || canInv,
+    canEdit: isMgr || canField || canInv,
+    canDelete: isMgr,
+    canDownloadDb: isMgr || canExportInv,
+    canExportDb: isMgr || canExportInv,
+    canDownloadReport: isMgr || canField || canExportInv,
+  };
+}
+
+export function resolveUserPermissions(
+  member: Pick<
+    TeamMember,
+    'canAdd' | 'canEdit' | 'canDelete' | 'canDownloadDb' | 'canExportDb' | 'canDownloadReport'
+  > | null | undefined,
+  jobTitle?: string | null
+): UserAuthorizationFlags {
+  const defaults = defaultPermissionsForRole(jobTitle);
+  if (!member) return defaults;
+  return {
+    canAdd: typeof member.canAdd === 'boolean' ? member.canAdd : defaults.canAdd,
+    canEdit: typeof member.canEdit === 'boolean' ? member.canEdit : defaults.canEdit,
+    canDelete: typeof member.canDelete === 'boolean' ? member.canDelete : defaults.canDelete,
+    canDownloadDb:
+      typeof member.canDownloadDb === 'boolean' ? member.canDownloadDb : defaults.canDownloadDb,
+    canExportDb:
+      typeof member.canExportDb === 'boolean' ? member.canExportDb : defaults.canExportDb,
+    canDownloadReport:
+      typeof member.canDownloadReport === 'boolean'
+        ? member.canDownloadReport
+        : defaults.canDownloadReport,
+  };
 }
 
 export function roleForJobTitle(jobTitle: string): RoleMode {
@@ -854,34 +1015,111 @@ const MONTH_MAP: Record<string, number> = {
   des: 12, desember: 12, dec: 12, december: 12,
 };
 
-export const EiSortHelpers = {
-  parseDateSortKey(raw: string): number {
-    const cleaned = (raw || '').trim();
-    if (!cleaned) return 0;
-    const ymd = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(cleaned);
-    if (ymd) {
-      const y = parseInt(ymd[1], 10);
-      const mo = Math.min(12, Math.max(1, parseInt(ymd[2], 10)));
-      const d = Math.min(31, Math.max(1, parseInt(ymd[3], 10)));
-      return y * 10000 + mo * 100 + d;
-    }
-    const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(cleaned);
-    if (dmy) {
-      const d = Math.min(31, Math.max(1, parseInt(dmy[1], 10)));
-      const mo = Math.min(12, Math.max(1, parseInt(dmy[2], 10)));
-      const y = parseInt(dmy[3], 10);
-      return y * 10000 + mo * 100 + d;
-    }
-    const tokens = cleaned.replace(/,/g, ' ').split(/\s+/).filter(Boolean);
-    if (tokens.length >= 3) {
-      const day = parseInt(tokens[0], 10);
-      const month = MONTH_MAP[tokens[1].toLowerCase().replace(/\.+$/, '')];
-      const year = parseInt(tokens[2], 10);
-      if (!Number.isNaN(day) && month && !Number.isNaN(year)) {
-        return year * 10000 + month * 100 + Math.min(31, Math.max(1, day));
+const DISPLAY_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+export function parseFlexibleDate(raw?: string | number | Date | null): Date | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : new Date(raw.getFullYear(), raw.getMonth(), raw.getDate());
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // Handle Excel/Sheets serial numbers (~20000..80000) or JS epoch ms
+    if (raw > 20000 && raw < 90000) {
+      const utcMs = Math.round((raw - 25569) * 86400 * 1000);
+      const dt = new Date(utcMs);
+      if (!Number.isNaN(dt.getTime())) {
+        return new Date(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
       }
     }
-    return 0;
+    const dt = new Date(raw);
+    if (!Number.isNaN(dt.getTime())) {
+      return new Date(dt.getFullYear(), dt.getMonth(), dt.getDate());
+    }
+    return null;
+  }
+
+  const cleaned = String(raw).trim();
+  if (!cleaned) return null;
+
+  // Numeric serial string
+  if (/^\d{5}(\.\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned);
+    if (num > 20000 && num < 90000) {
+      const utcMs = Math.round((num - 25569) * 86400 * 1000);
+      const dt = new Date(utcMs);
+      if (!Number.isNaN(dt.getTime())) {
+        return new Date(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+      }
+    }
+  }
+
+  // ISO date or ISO datetime e.g. 2026-09-05 or 2026-09-05T00:00:00.000Z
+  const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(cleaned);
+  if (isoMatch) {
+    const y = parseInt(isoMatch[1], 10);
+    const mo = Math.min(12, Math.max(1, parseInt(isoMatch[2], 10))) - 1;
+    const d = Math.min(31, Math.max(1, parseInt(isoMatch[3], 10)));
+    return new Date(y, mo, d);
+  }
+
+  // DD-MM-YYYY or DD/MM/YYYY
+  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(cleaned);
+  if (dmy) {
+    const d = Math.min(31, Math.max(1, parseInt(dmy[1], 10)));
+    const mo = Math.min(12, Math.max(1, parseInt(dmy[2], 10))) - 1;
+    const y = parseInt(dmy[3], 10);
+    return new Date(y, mo, d);
+  }
+
+  // "8 Nov 2026" / "08 Nov 2026" / "8 November 2026"
+  const tokens = cleaned.replace(/,/g, ' ').split(/\s+/).filter(Boolean);
+  if (tokens.length >= 3) {
+    const day = parseInt(tokens[0], 10);
+    const month = MONTH_MAP[tokens[1].toLowerCase().replace(/\.+$/, '')];
+    const year = parseInt(tokens[2], 10);
+    if (!Number.isNaN(day) && month && !Number.isNaN(year)) {
+      return new Date(year, month - 1, Math.min(31, Math.max(1, day)));
+    }
+  }
+
+  const parsedMs = Date.parse(cleaned);
+  if (!Number.isNaN(parsedMs)) {
+    const dt = new Date(parsedMs);
+    return new Date(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  }
+  return null;
+}
+
+export function formatDisplayDate(rawOrDate?: string | number | Date | null): string {
+  if (rawOrDate === null || rawOrDate === undefined || rawOrDate === '') {
+    const now = new Date();
+    return `${now.getDate()} ${DISPLAY_MONTHS[now.getMonth()]} ${now.getFullYear()}`;
+  }
+  const dt = parseFlexibleDate(rawOrDate);
+  if (!dt) return String(rawOrDate).trim();
+  return `${dt.getDate()} ${DISPLAY_MONTHS[dt.getMonth()]} ${dt.getFullYear()}`;
+}
+
+export function toDateInputValue(rawOrDate?: string | number | Date | null): string {
+  const dt = parseFlexibleDate(rawOrDate) || new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function daysSinceDate(raw?: string | number | Date | null, refDate: Date = new Date()): number | null {
+  const dt = parseFlexibleDate(raw);
+  if (!dt) return null;
+  const refDay = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
+  return Math.floor((refDay.getTime() - dt.getTime()) / (24 * 60 * 60 * 1000));
+}
+
+export const EiSortHelpers = {
+  parseDateSortKey(raw: string): number {
+    const dt = parseFlexibleDate(raw);
+    if (!dt) return 0;
+    return dt.getFullYear() * 10000 + (dt.getMonth() + 1) * 100 + dt.getDate();
   },
 
   parseTimeMinutes(raw: string): number {
@@ -1023,20 +1261,170 @@ export const EiActivitySummaryHelpers = {
 };
 
 export function formatIndonesianDate(date: Date = new Date()): string {
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
-  const day = String(date.getDate()).padStart(2, '0');
-  const month = months[date.getMonth()];
-  const year = date.getFullYear();
-  return `${day} ${month} ${year}`;
+  return formatDisplayDate(date);
 }
 
 export function formatTimeLabel(date: Date = new Date()): string {
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  const month = months[date.getMonth()];
-  return `${hh}:${mm} • ${day} ${month}`.slice(0, 40);
+  return `${formatDisplayDate(date)} • ${hh}:${mm}`;
+}
+
+function sheetTimestampToDate(ts?: SheetTimestamp): Date | null {
+  if (!ts) return null;
+  if (typeof ts === 'number') {
+    if (!Number.isFinite(ts)) return null;
+    if (ts > 20000 && ts < 90000) {
+      const utcMs = Math.round((ts - 25569) * 86400 * 1000);
+      const dt = new Date(utcMs);
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+    const dt = new Date(ts);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+  if (typeof ts === 'string') {
+    const trimmed = ts.trim();
+    if (!trimmed) return null;
+    if (/^\d{5}(\.\d+)?$/.test(trimmed)) {
+      const serial = Number(trimmed);
+      if (serial > 20000 && serial < 90000) {
+        const utcMs = Math.round((serial - 25569) * 86400 * 1000);
+        const dt = new Date(utcMs);
+        return Number.isNaN(dt.getTime()) ? null : dt;
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed);
+    }
+    const flex = parseFlexibleDate(trimmed);
+    return flex;
+  }
+  try {
+    if (typeof ts.toDate === 'function') {
+      const dt = ts.toDate();
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+    const ms = ts.toMillis();
+    const dt = new Date(ms);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  } catch {
+    return null;
+  }
+}
+
+export function formatTeamTimestampDisplay(
+  raw?: string | number | null,
+  fallbackTs?: SheetTimestamp
+): string {
+  const fallbackDate = sheetTimestampToDate(fallbackTs);
+  const formatDateAndTime = (dt: Date, useUtcTime = false): string => {
+    const dayDate = useUtcTime
+      ? new Date(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate())
+      : new Date(dt.getFullYear(), dt.getMonth(), dt.getDate());
+    const hh = String(useUtcTime ? dt.getUTCHours() : dt.getHours()).padStart(2, '0');
+    const mm = String(useUtcTime ? dt.getUTCMinutes() : dt.getMinutes()).padStart(2, '0');
+    return `${formatDisplayDate(dayDate)} • ${hh}:${mm}`;
+  };
+
+  const str = raw === null || raw === undefined ? '' : String(raw).trim();
+  if (!str || str === '-') {
+    return fallbackDate ? formatDateAndTime(fallbackDate) : '-';
+  }
+
+  // 1. Numeric / Sheets serial string
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (Number.isFinite(num)) {
+      // Pure time fraction of a day from Google Sheets (e.g. 0.3333333 for 08:00)
+      if (num >= 0 && num < 1) {
+        const totalMins = Math.round(num * 24 * 60) % 1440;
+        const hh = String(Math.floor(totalMins / 60)).padStart(2, '0');
+        const mm = String(totalMins % 60).padStart(2, '0');
+        return fallbackDate
+          ? `${formatDisplayDate(fallbackDate)} • ${hh}:${mm}`
+          : `${hh}:${mm}`;
+      }
+      // Excel/Sheets serial date (+ optional fractional time)
+      if (num > 20000 && num < 90000) {
+        const wholeDays = Math.floor(num);
+        const frac = num - wholeDays;
+        const utcMs = Math.round((wholeDays - 25569) * 86400 * 1000);
+        const dt = new Date(utcMs);
+        if (!Number.isNaN(dt.getTime())) {
+          const dateLabel = formatDisplayDate(
+            new Date(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate())
+          );
+          if (frac > 0.0005) {
+            const totalMins = Math.round(frac * 24 * 60) % 1440;
+            const hh = String(Math.floor(totalMins / 60)).padStart(2, '0');
+            const mm = String(totalMins % 60).padStart(2, '0');
+            return `${dateLabel} • ${hh}:${mm}`;
+          }
+          return dateLabel;
+        }
+      }
+    }
+  }
+
+  // 2. Time-only e.g. "08:00" or "08.00"
+  const timeOnly = /^(\d{1,2})[:.](\d{2})(?::\d{2})?$/.exec(str);
+  if (timeOnly) {
+    const hh = String(Math.min(23, parseInt(timeOnly[1], 10))).padStart(2, '0');
+    const mm = String(Math.min(59, parseInt(timeOnly[2], 10))).padStart(2, '0');
+    return fallbackDate
+      ? `${formatDisplayDate(fallbackDate)} • ${hh}:${mm}`
+      : `${hh}:${mm}`;
+  }
+
+  // 3. Legacy "HH:mm • DD Mon" (no year)
+  const legacyBullet = /^(\d{1,2})[:.](\d{2})\s*[•\-|,]\s*(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$/.exec(
+    str
+  );
+  if (legacyBullet) {
+    const hh = String(Math.min(23, parseInt(legacyBullet[1], 10))).padStart(2, '0');
+    const mm = String(Math.min(59, parseInt(legacyBullet[2], 10))).padStart(2, '0');
+    const day = Math.min(31, Math.max(1, parseInt(legacyBullet[3], 10)));
+    const mon = MONTH_MAP[legacyBullet[4].toLowerCase()];
+    const year = legacyBullet[5]
+      ? parseInt(legacyBullet[5], 10)
+      : (fallbackDate || new Date()).getFullYear();
+    if (mon) {
+      return `${formatDisplayDate(new Date(year, mon - 1, day))} • ${hh}:${mm}`;
+    }
+  }
+
+  // 4. Already "DD Mon YYYY • HH:mm" or "DD Mon YYYY, HH:mm"
+  const dateFirstTime = /^(.+?)\s*[•,]\s*(\d{1,2})[:.](\d{2})$/.exec(str);
+  if (dateFirstTime) {
+    const parsedDate = parseFlexibleDate(dateFirstTime[1]);
+    if (parsedDate) {
+      const hh = String(Math.min(23, parseInt(dateFirstTime[2], 10))).padStart(2, '0');
+      const mm = String(Math.min(59, parseInt(dateFirstTime[3], 10))).padStart(2, '0');
+      return `${formatDisplayDate(parsedDate)} • ${hh}:${mm}`;
+    }
+  }
+
+  // 5. ISO datetime with T (e.g. 2026-11-30T10:04:56.000Z)
+  if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
+    const ms = Date.parse(str);
+    if (!Number.isNaN(ms)) {
+      return formatDateAndTime(new Date(ms));
+    }
+  }
+
+  // 6. Date-only string
+  const flexDate = parseFlexibleDate(str);
+  if (flexDate) {
+    if (fallbackDate) {
+      const hh = String(fallbackDate.getHours()).padStart(2, '0');
+      const mm = String(fallbackDate.getMinutes()).padStart(2, '0');
+      return `${formatDisplayDate(flexDate)} • ${hh}:${mm}`;
+    }
+    return formatDisplayDate(flexDate);
+  }
+
+  return fallbackDate ? `${formatDisplayDate(fallbackDate)} • ${str}` : str;
 }
 
 export function formatRupiah(amount: number): string {
@@ -1193,17 +1581,16 @@ export function hydrateInventoryItemsWithCatalog(
 
 export function sortInventoryTransactions(txs: InventoryTransaction[]): InventoryTransaction[] {
   return [...txs].sort((a, b) => {
-    const fieldDiff = naturalCompare(a.fieldName, b.fieldName);
-    if (fieldDiff !== 0) return fieldDiff;
-    const numDiff = naturalCompare(a.itemNumber, b.itemNumber);
-    if (numDiff !== 0) return numDiff;
-    const nameDiff = naturalCompare(a.itemName, b.itemName);
-    if (nameDiff !== 0) return nameDiff;
     const dateDiff = EiSortHelpers.parseDateSortKey(b.txDate) - EiSortHelpers.parseDateSortKey(a.txDate);
     if (dateDiff !== 0) return dateDiff;
     const tsB = EiSortHelpers.timestampMillis(b.updatedAt) || EiSortHelpers.timestampMillis(b.createdAt);
     const tsA = EiSortHelpers.timestampMillis(a.updatedAt) || EiSortHelpers.timestampMillis(a.createdAt);
-    return tsB - tsA;
+    if (tsB !== tsA) return tsB - tsA;
+    const fieldDiff = naturalCompare(a.fieldName, b.fieldName);
+    if (fieldDiff !== 0) return fieldDiff;
+    const numDiff = naturalCompare(a.itemNumber, b.itemNumber);
+    if (numDiff !== 0) return numDiff;
+    return naturalCompare(a.itemName, b.itemName);
   });
 }
 

@@ -13,13 +13,15 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: false,
+        includeAssets: ['favicon.png', 'apple-touch-icon.png'],
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+          navigateFallbackDenylist: [/^\/__\/auth\//, /^\/__\/firebase\//, /^\/api\//],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
@@ -56,8 +58,8 @@ export default defineConfig(() => {
         },
         manifest: {
           id: '/',
-          name: 'SCM Operation & EII Team',
-          short_name: 'SCM & EII',
+          name: 'SCM Operation & EII',
+          short_name: 'SCM Operation & EII',
           description:
             'Aplikasi Android PWA operasional SCM Operation & EII Team — Monitoring EII Work, Daily Report, SCM & Logistik, Status Unit, Inventory, serta Posisi Tim di Google Sheets.',
           theme_color: '#1554B5',
@@ -78,12 +80,6 @@ export default defineConfig(() => {
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
             },
           ],
         },

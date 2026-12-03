@@ -1,0 +1,76 @@
+{
+  "entities": {
+    "TeamPresence": {
+      "title": "TeamPresence",
+      "description": "Real-time online/offline heartbeat status for an authenticated team member across web, PWA, and Android devices without storing PII.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the signed-in team member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Locked shared spreadsheet workspace identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Sanitized display name of the team member.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "emailHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of lowercase Google account email for privacy-preserving matching.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]*$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Current connection presence state.",
+          "enum": ["ONLINE", "OFFLINE"],
+          "maxLength": 16
+        },
+        "lastSeenMs": {
+          "type": "number",
+          "description": "Client epoch milliseconds when heartbeat was recorded."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when presence document was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest presence update."
+        }
+      },
+      "required": [
+        "userId",
+        "workspaceId",
+        "name",
+        "emailHash",
+        "status",
+        "lastSeenMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/presence/{userId}": {
+      "schema": {
+        "$ref": "#/entities/TeamPresence"
+      },
+      "description": "Stores real-time online/offline status per authenticated user UID for the shared operational workspace."
+    }
+  }
+}

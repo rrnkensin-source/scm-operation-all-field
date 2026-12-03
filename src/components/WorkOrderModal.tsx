@@ -1,19 +1,27 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Building2, Loader2, Lock, RefreshCw, Trash2, X } from 'lucide-react';
+import { Calendar, Loader2, RefreshCw, Trash2, X } from 'lucide-react';
 import {
+  ALL_WORK_PLACEMENTS_LABEL,
   EiSeedDefaults,
+  formatDisplayDate,
+  formatWorkPlacementList,
+  hasAllPlacementAccess,
+  isAllPlacementValue,
   normalizeWorkPlacement,
   parseWorkOrderCategory,
   parseWorkOrderStatus,
+  parseWorkPlacementList,
   resolveAfterPhotos,
   resolveBeforePhotos,
   sanitizePersonNameOnly,
+  toDateInputValue,
   WorkOrderCategory,
   WorkOrderStatus,
   type TeamMember,
   type WorkOrder,
 } from '../models/eiModels';
 import { PhotoUploaderSection } from './PhotoUploaderSection';
+import { PlacementMultiSelectField } from './PlacementMultiSelectField';
 
 interface WorkOrderModalProps {
   mode: 'create' | 'edit' | 'photo';
@@ -24,6 +32,7 @@ interface WorkOrderModalProps {
   placementOptions?: string[];
   defaultWorkPlacement?: string;
   allowSelectPlacement?: boolean;
+  allowAllWorkPlacements?: boolean;
   canEdit?: boolean;
   isSubmitting: boolean;
   onClose: () => void;
@@ -34,6 +43,7 @@ interface WorkOrderModalProps {
     workPlacement?: string;
     description: string;
     status: WorkOrderStatus;
+    reportDate: string;
     beforePhotoUris: string[];
     afterPhotoUris: string[];
   }) => Promise<void>;
@@ -54,6 +64,7 @@ export function WorkOrderModal({
   placementOptions = [],
   defaultWorkPlacement = '',
   allowSelectPlacement = true,
+  allowAllWorkPlacements = true,
   canEdit = true,
   isSubmitting,
   onClose,
@@ -116,13 +127,51 @@ export function WorkOrderModal({
   const [category, setCategory] = useState<WorkOrderCategory>(
     existingWorkOrder ? parseWorkOrderCategory(existingWorkOrder.category) : initialCategory
   );
+  const [reportDateInput, setReportDateInput] = useState(() =>
+    toDateInputValue(existingWorkOrder?.reportDate || new Date())
+  );
   const [equipmentTag, setEquipmentTag] = useState(existingWorkOrder?.equipmentTag || '');
   const [technician, setTechnician] = useState(initialTech);
+
+  const cleanPlacementOptions = useMemo(() => {
+    const set = new Set<string>();
+    placementOptions.forEach((opt) => {
+      parseWorkPlacementList(opt).forEach((item) => {
+        if (!isAllPlacementValue(item)) set.add(item);
+      });
+    });
+    if (existingWorkOrder?.workPlacement) {
+      parseWorkPlacementList(existingWorkOrder.workPlacement).forEach((item) => {
+        if (!isAllPlacementValue(item)) set.add(item);
+      });
+    }
+    return Array.from(set);
+  }, [placementOptions, existingWorkOrder?.workPlacement]);
+
+  const [placementTouched, setPlacementTouched] = useState(
+    Boolean(existingWorkOrder?.workPlacement?.trim())
+  );
   const [workPlacement, setWorkPlacement] = useState(() => {
-    const memberWp = memberPlacementMap.get(sanitizePersonNameOnly(initialTech).toLowerCase()) || '';
+    const existingWp = normalizeWorkPlacement(existingWorkOrder?.workPlacement);
+    if (existingWp) {
+      if (isAllPlacementValue(existingWp)) return ALL_WORK_PLACEMENTS_LABEL;
+      return formatWorkPlacementList(parseWorkPlacementList(existingWp)) || existingWp;
+    }
     if (!allowSelectPlacement && defaultWorkPlacement) return defaultWorkPlacement;
-    return memberWp || normalizeWorkPlacement(existingWorkOrder?.workPlacement) || defaultWorkPlacement || '';
+    const initialMemberRaw =
+      memberPlacementMap.get(sanitizePersonNameOnly(initialTech).toLowerCase()) || '';
+    const initialMemberList = parseWorkPlacementList(initialMemberRaw);
+    if (initialMemberList.length >= 1 && !initialMemberList.some((p) => hasAllPlacementAccess(p))) {
+      return formatWorkPlacementList(initialMemberList);
+    }
+    if (defaultWorkPlacement && !hasAllPlacementAccess(defaultWorkPlacement)) {
+      return formatWorkPlacementList(parseWorkPlacementList(defaultWorkPlacement)) || defaultWorkPlacement;
+    }
+    return allowAllWorkPlacements
+      ? ALL_WORK_PLACEMENTS_LABEL
+      : formatWorkPlacementList(cleanPlacementOptions);
   });
+
   const [description, setDescription] = useState(existingWorkOrder?.description || '');
   const [status, setStatus] = useState<WorkOrderStatus>(
     existingWorkOrder ? parseWorkOrderStatus(existingWorkOrder.status) : WorkOrderStatus.OPEN
@@ -138,21 +187,34 @@ export function WorkOrderModal({
 
   const selectedMemberPlacement =
     memberPlacementMap.get(sanitizePersonNameOnly(technician).toLowerCase()) || '';
-  const lockedPlacement =
-    !allowSelectPlacement
-      ? defaultWorkPlacement || selectedMemberPlacement || workPlacement
-      : selectedMemberPlacement;
-  const effectivePlacement = normalizeWorkPlacement(lockedPlacement || workPlacement);
+  const isPlacementLocked = !allowSelectPlacement;
+  const effectivePlacement = isPlacementLocked
+    ? normalizeWorkPlacement(defaultWorkPlacement || selectedMemberPlacement || workPlacement)
+    : isAllPlacementValue(workPlacement)
+    ? ALL_WORK_PLACEMENTS_LABEL
+    : formatWorkPlacementList(parseWorkPlacementList(workPlacement));
 
   const handleTechnicianChange = (nextTech: string) => {
     setTechnician(nextTech);
+    if (!allowSelectPlacement) {
+      if (defaultWorkPlacement) setWorkPlacement(defaultWorkPlacement);
+      return;
+    }
+    if (placementTouched) return;
     const nextWp = memberPlacementMap.get(sanitizePersonNameOnly(nextTech).toLowerCase()) || '';
-    if (!allowSelectPlacement && defaultWorkPlacement) {
-      setWorkPlacement(defaultWorkPlacement);
-    } else if (nextWp) {
-      setWorkPlacement(nextWp);
+    const nextList = parseWorkPlacementList(nextWp);
+    if (nextList.length >= 1 && !nextList.some((p) => hasAllPlacementAccess(p))) {
+      setWorkPlacement(formatWorkPlacementList(nextList));
+    } else if (defaultWorkPlacement && !hasAllPlacementAccess(defaultWorkPlacement)) {
+      setWorkPlacement(
+        formatWorkPlacementList(parseWorkPlacementList(defaultWorkPlacement)) || defaultWorkPlacement
+      );
     } else {
-      setWorkPlacement(defaultWorkPlacement || '');
+      setWorkPlacement(
+        allowAllWorkPlacements
+          ? ALL_WORK_PLACEMENTS_LABEL
+          : formatWorkPlacementList(cleanPlacementOptions)
+      );
     }
   };
 
@@ -164,6 +226,10 @@ export function WorkOrderModal({
     }
     if (!technician.trim()) {
       setError('Teknisi / PIC pelaksana wajib dipilih.');
+      return;
+    }
+    if (!effectivePlacement) {
+      setError('Penempatan Kerja / Field wajib dipilih minimal 1 lokasi.');
       return;
     }
     if (!description.trim()) {
@@ -178,6 +244,7 @@ export function WorkOrderModal({
       workPlacement: effectivePlacement,
       description,
       status,
+      reportDate: formatDisplayDate(reportDateInput),
       beforePhotoUris: beforePhotos,
       afterPhotoUris: afterPhotos,
     });
@@ -197,7 +264,9 @@ export function WorkOrderModal({
               </h3>
               <p className="text-xs text-[#526684]">
                 PIC: {sanitizePersonNameOnly(existingWorkOrder.technician)} •{' '}
-                {existingWorkOrder.reportDate}
+                {existingWorkOrder.reportDate
+                  ? formatDisplayDate(existingWorkOrder.reportDate)
+                  : '-'}
               </p>
             </div>
             <button
@@ -317,7 +386,26 @@ export function WorkOrderModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 flex items-center justify-between text-xs font-bold text-[#162742]">
+                <span>Tanggal WO</span>
+                <span className="rounded bg-[#EEF5FF] px-1.5 py-0.5 text-[10px] font-extrabold text-[#1554B5]">
+                  {formatDisplayDate(reportDateInput)}
+                </span>
+              </label>
+              <div className="relative">
+                <Calendar className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#1554B5]" />
+                <input
+                  type="date"
+                  value={reportDateInput}
+                  onChange={(e) => setReportDateInput(e.target.value)}
+                  className="w-full rounded-xl border border-[#D5E2F4] bg-white py-2.5 pr-3 pl-9 text-sm font-bold text-[#162742] focus:border-[#2573E8] focus:outline-none"
+                  required
+                />
+              </div>
+            </div>
+
             <div>
               <label className="mb-1 block text-xs font-bold text-[#162742]">
                 Tag Number / Nama Pekerjaan
@@ -356,38 +444,18 @@ export function WorkOrderModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-bold text-[#162742]">
-              Penempatan Kerja / Site {lockedPlacement ? '(Terkunci sesuai Tim)' : ''}
-            </label>
-            {allowSelectPlacement && !lockedPlacement ? (
-              <select
-                value={workPlacement}
-                onChange={(e) => setWorkPlacement(e.target.value)}
-                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm font-semibold text-[#162742] focus:border-[#2573E8] focus:outline-none"
-              >
-                <option value="">Umum / Semua Penempatan</option>
-                {Array.from(
-                  new Set([...(workPlacement ? [workPlacement] : []), ...placementOptions].filter(Boolean))
-                ).map((wp) => (
-                  <option key={wp} value={wp}>
-                    {wp}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3.5 py-2.5 text-xs font-bold text-[#1554B5]">
-                <span className="inline-flex items-center gap-1.5">
-                  <Building2 className="h-3.5 w-3.5 shrink-0" />
-                  {effectivePlacement || '-'}
-                </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-[#1554B5]">
-                  <Lock className="h-3 w-3" />
-                  Sesuai List Tim
-                </span>
-              </div>
-            )}
-          </div>
+          <PlacementMultiSelectField
+            isLocked={isPlacementLocked}
+            lockedValue={effectivePlacement}
+            options={cleanPlacementOptions}
+            value={workPlacement}
+            allowGlobalAllOption={allowAllWorkPlacements}
+            onChange={(next) => {
+              setPlacementTouched(true);
+              setWorkPlacement(next);
+              setError(null);
+            }}
+          />
 
           <div>
             <label className="mb-1 block text-xs font-bold text-[#162742]">

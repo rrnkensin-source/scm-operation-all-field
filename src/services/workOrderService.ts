@@ -1,7 +1,8 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   EiSeedDefaults,
   EiSortHelpers,
+  formatDisplayDate,
   formatIndonesianDate,
   nextWorkOrderStatus,
   normalizeWorkPlacement,
@@ -21,8 +22,8 @@ import {
 } from './sheetsStore';
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
 }
@@ -44,7 +45,7 @@ export function subscribeWorkOrders(
         workPlacement: d.workPlacement || '',
         description: d.description || '',
         status: d.status || WorkOrderStatus.OPEN,
-        reportDate: d.reportDate || '',
+        reportDate: d.reportDate ? formatDisplayDate(d.reportDate) : '',
         beforePhotoUri: d.beforePhotoUri || null,
         afterPhotoUri: d.afterPhotoUri || null,
         beforePhotoUris: parseJsonStringArray(d.beforePhotoUris),
@@ -69,6 +70,7 @@ export async function addWorkOrder(
     workPlacement?: string;
     description: string;
     status: WorkOrderStatus;
+    reportDate?: string;
     nextCodeNumber: number;
     beforePhotoUris?: string[];
     afterPhotoUris?: string[];
@@ -86,7 +88,9 @@ export async function addWorkOrder(
   if (!cleanDesc) throw new Error('Deskripsi pekerjaan wajib diisi.');
 
   const woCode = `WO-${String(params.nextCodeNumber).padStart(3, '0')}`.slice(0, 30);
-  const reportDate = formatIndonesianDate(new Date()).slice(0, 40);
+  const reportDate = (
+    params.reportDate ? formatDisplayDate(params.reportDate) : formatIndonesianDate(new Date())
+  ).slice(0, 40);
   const now = nowIsoString();
 
   await mutateTab('work_orders', (rows) => [
@@ -123,6 +127,7 @@ export async function updateWorkOrder(
     workPlacement?: string;
     description: string;
     status: WorkOrderStatus;
+    reportDate?: string;
     beforePhotoUris: string[];
     afterPhotoUris: string[];
   }
@@ -153,6 +158,9 @@ export async function updateWorkOrder(
                 : r.workPlacement || '',
             description: cleanDesc,
             status: params.status,
+            reportDate: params.reportDate
+              ? formatDisplayDate(params.reportDate).slice(0, 40)
+              : r.reportDate || formatIndonesianDate(new Date()),
             beforePhotoUri: cleanBefore[0] || '',
             afterPhotoUri: cleanAfter[0] || '',
             beforePhotoUris: JSON.stringify(cleanBefore),

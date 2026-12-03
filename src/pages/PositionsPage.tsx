@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react';
-import { Building2, Clock, MapPin, Plus, Trash2 } from 'lucide-react';
+import { BellRing, Building2, Clock, MapPin, Plus, Trash2 } from 'lucide-react';
 import {
   badgeCodeForRole,
+  formatTeamTimestampDisplay,
   hasAllPlacementAccess,
   parseWorkPlacementList,
   parseWorkPositionStatus,
   sanitizePersonNameOnly,
   WorkPositionStatus,
+  type PersonnelNote,
   type TeamMember,
   type WorkStatusLog,
 } from '../models/eiModels';
@@ -15,10 +17,12 @@ import { getWorkPositionStyle } from '../components/StatusStyles';
 interface PositionsPageProps {
   teamMembers: TeamMember[];
   workStatusLogs: WorkStatusLog[];
+  personnelNotes?: PersonnelNote[];
   userWorkPlacement?: string;
   hasFullPlacementAccess?: boolean;
   canEdit?: boolean;
   onOpenUpdateStatus: (personName?: string | null) => void;
+  onOpenPersonnelNotes?: () => void;
   onDeletePerson?: (
     personName: string,
     matchingMemberId: string | null,
@@ -43,13 +47,19 @@ interface ResolvedTeamPosition {
 export function PositionsPage({
   teamMembers,
   workStatusLogs,
+  personnelNotes = [],
   userWorkPlacement = '',
   hasFullPlacementAccess = false,
   canEdit = true,
   onOpenUpdateStatus,
+  onOpenPersonnelNotes,
   onDeletePerson,
   onDeleteLog,
 }: PositionsPageProps) {
+  const openPersonnelNotes = useMemo(
+    () => personnelNotes.filter((n) => n.status === 'OPEN'),
+    [personnelNotes]
+  );
   const [selectedFilter, setSelectedFilter] = useState<WorkPositionStatus | null>(null);
   const [confirmPersonKey, setConfirmPersonKey] = useState<string | null>(null);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
@@ -78,8 +88,9 @@ export function PositionsPage({
       const log = latestLogByPerson.get(key);
       const resolvedStatus = parseWorkPositionStatus(log?.workStatus || member.status);
       const resolvedNote = log?.destinationNote?.trim() || member.workNote?.trim() || '';
-      const resolvedTime =
-        log?.timeLabel?.trim() || (member.lastTime && member.lastTime !== '-' ? member.lastTime : '-');
+      const resolvedTime = log?.timeLabel?.trim()
+        ? formatTeamTimestampDisplay(log.timeLabel, log.updatedAt || log.createdAt)
+        : formatTeamTimestampDisplay(member.lastTime, member.updatedAt || member.createdAt);
 
       list.push({
         id: member.id || cleanName,
@@ -108,7 +119,7 @@ export function PositionsPage({
           placements: [],
           status: parseWorkPositionStatus(log.workStatus),
           locationNote: log.destinationNote,
-          lastTime: log.timeLabel || '-',
+          lastTime: formatTeamTimestampDisplay(log.timeLabel, log.updatedAt || log.createdAt),
         });
       }
     });
@@ -145,15 +156,67 @@ export function PositionsPage({
               : `Akses Penempatan: ${userWorkPlacement || '-'}`}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onOpenUpdateStatus(null)}
-          className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-4 py-2 text-xs font-bold text-white transition hover:bg-white/30"
-        >
-          <Plus className="h-4 w-4" />
-          Isi Status
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenPersonnelNotes && (
+            <button
+              type="button"
+              onClick={onOpenPersonnelNotes}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/15 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-white/25"
+            >
+              <BellRing className="h-3.5 w-3.5" />
+              Catatan Personil ({openPersonnelNotes.length})
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenUpdateStatus(null)}
+            className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-4 py-2 text-xs font-bold text-white transition hover:bg-white/30"
+          >
+            <Plus className="h-4 w-4" />
+            Isi Status
+          </button>
+        </div>
       </div>
+
+      {/* Active Personnel Notes Banner */}
+      {onOpenPersonnelNotes && (
+        <div className="rounded-2xl border border-[#BFD5F8] bg-[#EEF5FF]/80 p-3.5 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BellRing className="h-4 w-4 text-[#1554B5]" />
+              <span className="text-xs font-extrabold text-[#162742]">
+                Notifikasi &amp; Catatan Antar Personil ({openPersonnelNotes.length} Aktif)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenPersonnelNotes}
+              className="rounded-xl bg-[#1554B5] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-[#2573E8]"
+            >
+              Buka / Kirim Catatan
+            </button>
+          </div>
+          {openPersonnelNotes.length > 0 && (
+            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {openPersonnelNotes.slice(0, 4).map((note) => (
+                <button
+                  key={note.id}
+                  type="button"
+                  onClick={onOpenPersonnelNotes}
+                  className="rounded-xl border border-[#D5E2F4] bg-white px-3 py-2 text-left transition hover:border-[#2573E8]"
+                >
+                  <p className="text-[11px] font-extrabold text-[#1554B5]">
+                    {note.senderName} → {note.recipientName}
+                  </p>
+                  <p className="mt-0.5 line-clamp-1 text-xs text-[#162742]">
+                    {note.unfinishedWork || note.neededItems || note.issueDescription}
+                  </p>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Filter Chips */}
       <div className="flex flex-wrap gap-1.5">
@@ -328,7 +391,9 @@ export function PositionsPage({
                     )}
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="font-mono text-[11px] text-[#7D90AC]">{log.timeLabel}</span>
+                    <span className="font-mono text-[11px] text-[#7D90AC]">
+                      {formatTeamTimestampDisplay(log.timeLabel, log.updatedAt || log.createdAt)}
+                    </span>
                     {canEdit && onDeleteLog && log.id && (
                       <button
                         type="button"

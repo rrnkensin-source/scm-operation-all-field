@@ -1,7 +1,8 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   EiSeedDefaults,
   EiSortHelpers,
+  formatDisplayDate,
   formatIndonesianDate,
   nextScmJobStatus,
   normalizeWorkPlacement,
@@ -21,8 +22,8 @@ import {
 } from './sheetsStore';
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
 }
@@ -46,7 +47,7 @@ export function subscribeScmJobs(
         workPlacement: d.workPlacement || '',
         description: d.description || '',
         status: d.status || ScmJobStatus.OPEN,
-        jobDate: d.jobDate || '',
+        jobDate: d.jobDate ? formatDisplayDate(d.jobDate) : '',
         beforePhotoUri: d.beforePhotoUri || null,
         afterPhotoUri: d.afterPhotoUri || null,
         beforePhotoUris: parseJsonStringArray(d.beforePhotoUris),
@@ -73,6 +74,7 @@ export async function addScmJob(
     workPlacement?: string;
     description: string;
     status: ScmJobStatus;
+    jobDate?: string;
     nextCodeNumber: number;
     beforePhotoUris?: string[];
     afterPhotoUris?: string[];
@@ -92,7 +94,9 @@ export async function addScmJob(
   if (!cleanDesc) throw new Error('Rincian pekerjaan SCM wajib diisi.');
 
   const jobCode = `SCM-${String(params.nextCodeNumber).padStart(3, '0')}`.slice(0, 30);
-  const jobDate = formatIndonesianDate(new Date()).slice(0, 40);
+  const jobDate = (
+    params.jobDate ? formatDisplayDate(params.jobDate) : formatIndonesianDate(new Date())
+  ).slice(0, 40);
   const now = nowIsoString();
 
   await mutateTab('scm_jobs', (rows) => [
@@ -133,6 +137,7 @@ export async function updateScmJob(
     workPlacement?: string;
     description: string;
     status: ScmJobStatus;
+    jobDate?: string;
     beforePhotoUris: string[];
     afterPhotoUris: string[];
   }
@@ -167,6 +172,9 @@ export async function updateScmJob(
                 : r.workPlacement || '',
             description: cleanDesc,
             status: params.status,
+            jobDate: params.jobDate
+              ? formatDisplayDate(params.jobDate).slice(0, 40)
+              : r.jobDate || formatIndonesianDate(new Date()),
             beforePhotoUri: cleanBefore[0] || '',
             afterPhotoUri: cleanAfter[0] || '',
             beforePhotoUris: JSON.stringify(cleanBefore),

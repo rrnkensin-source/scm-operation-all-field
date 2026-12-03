@@ -1,6 +1,7 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   EiSeedDefaults,
+  formatDisplayDate,
   formatIndonesianDate,
   sortInventoryCatalog,
   sortInventoryDestinations,
@@ -33,10 +34,37 @@ export interface ImportBatchProgress {
 }
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
+}
+
+function normalizeTxType(raw: unknown): 'IN' | 'OUT' {
+  const clean = String(raw ?? '').trim().toUpperCase();
+  if (clean === 'OUT' || clean === 'KELUAR' || clean === 'PEMAKAIAN') return 'OUT';
+  return 'IN';
+}
+
+export const NEGATIVE_STOCK_ERROR_MESSAGE =
+  'Anda tidak punya stock barang periksa lagi, atau tambahkan stock dulu';
+
+function computeAvailableStockInDraft(
+  items: RawSheetRow[],
+  txs: RawSheetRow[],
+  itemId: string,
+  excludeTxId?: string
+): number {
+  const item = items.find((it) => it.id === itemId);
+  if (!item) return 0;
+  let balance = Math.max(0, parseNum(item.initialStock, 0));
+  for (const tx of txs) {
+    if (excludeTxId && tx.id === excludeTxId) continue;
+    if ((tx.itemId || '').trim() !== itemId) continue;
+    const qty = Math.max(0, parseNum(tx.quantity, 0));
+    balance += normalizeTxType(tx.txType) === 'OUT' ? -qty : qty;
+  }
+  return balance;
 }
 
 function recomputeCurrentStocksInDraft(
@@ -49,7 +77,7 @@ function recomputeCurrentStocksInDraft(
     const itemId = (tx.itemId || '').trim();
     if (!itemId) continue;
     const qty = Math.max(0, parseNum(tx.quantity, 0));
-    const signed = tx.txType === 'OUT' ? -qty : qty;
+    const signed = normalizeTxType(tx.txType) === 'OUT' ? -qty : qty;
     deltaByItem.set(itemId, (deltaByItem.get(itemId) ?? 0) + signed);
   }
   const now = nowIsoString();
@@ -165,13 +193,14 @@ export function subscribeInventoryTransactions(
       const items: InventoryTransaction[] = rows.map((d) => {
         const qty = parseNum(d.quantity, 0);
         const unitPrice = parseNum(d.unitPrice, 0);
+        const resolvedField = (d.fieldName || d.fieldLocation || '').trim();
         return {
           id: d.id,
           workspaceId: d.workspaceId || EiSeedDefaults.SHARED_WORKSPACE_ID,
           userId: d.userId || '',
-          txType: d.txType === 'OUT' ? 'OUT' : 'IN',
+          txType: normalizeTxType(d.txType),
           fieldId: d.fieldId || '',
-          fieldName: d.fieldName || '',
+          fieldName: resolvedField,
           itemId: d.itemId || '',
           itemNumber: d.itemNumber || '',
           itemName: d.itemName || '',
@@ -1208,32 +1237,69 @@ export async function addInventoryTransaction(
   }
 ): Promise<void> {
   const uid = requireUserId(userId);
+  const txType = normalizeTxType(params.txType);
   const quantity = Number(params.quantity) || 0;
   if (quantity <= 0) throw new Error('Jumlah barang harus lebih dari 0.');
   const unitPrice = Math.max(0, Number(params.unitPrice) || 0);
   const totalPrice = quantity * unitPrice;
-  const cleanFieldId = (params.fieldId || '').trim().slice(0, 128);
-  const cleanFieldName = (params.fieldName || '').trim().slice(0, 100);
-  const cleanItemId = (params.itemId || '').trim().slice(0, 128);
+  const cleanFieldIdInput = (params.fieldId || '').trim().slice(0, 128);
+  const cleanFieldNameInput = (params.fieldName || '').trim().slice(0, 100);
+  const cleanItemIdInput = (params.itemId || '').trim().slice(0, 128);
   const cleanItemNumber = (params.itemNumber || '').trim().slice(0, 80);
   const cleanItemName = (params.itemName || '').trim().slice(0, 140);
-  const cleanDestination = (params.destination || '').trim().slice(0, 120);
+  const cleanDestination = (params.destination || '').trim().slice(0, 240);
   const cleanPic = (params.picName || '').trim().slice(0, 80) || 'Tim E&I';
-  const cleanDate = (params.txDate || '').trim().slice(0, 40) || formatIndonesianDate(new Date());
-  if (!cleanFieldName) throw new Error('Field barang wajib dipilih.');
-  if (!cleanItemId || !cleanItemNumber || !cleanItemName) throw new Error('Barang wajib dipilih.');
+  const cleanDate = formatDisplayDate(params.txDate || new Date()).slice(0, 40);
+  if (!cleanItemNumber || !cleanItemName) throw new Error('Barang wajib dipilih.');
 
   const now = nowIsoString();
   await mutateTabs((draft) => {
+    const matchedItem =
+      (cleanItemIdInput
+        ? draft.inventory_items.find((it) => it.id === cleanItemIdInput)
+        : undefined) ||
+      draft.inventory_items.find(
+        (it) =>
+          (it.itemNumber || '').trim().toLowerCase() === cleanItemNumber.toLowerCase() &&
+          (!cleanFieldNameInput ||
+            (it.fieldLocation || it.fieldName || '').trim().toLowerCase() ===
+              cleanFieldNameInput.toLowerCase())
+      );
+
+    if (txType === 'OUT') {
+      if (!matchedItem) {
+        throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+      }
+      const available = computeAvailableStockInDraft(
+        draft.inventory_items,
+        draft.inventory_transactions,
+        matchedItem.id
+      );
+      if (available - quantity < 0) {
+        throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+      }
+    }
+
+    const resolvedFieldName =
+      cleanFieldNameInput ||
+      (matchedItem?.fieldLocation || matchedItem?.fieldName || '').trim() ||
+      'Medco Fariz';
+    const matchedField = draft.inventory_fields.find(
+      (f) => (f.name || '').trim().toLowerCase() === resolvedFieldName.toLowerCase()
+    );
+    const resolvedFieldId =
+      cleanFieldIdInput || matchedItem?.fieldId || matchedField?.id || 'general';
+    const resolvedItemId = matchedItem?.id || cleanItemIdInput || generateRecordId('inv');
+
     draft.inventory_transactions.push(
       toSheetRow({
         id: generateRecordId('tx'),
         workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
         userId: uid,
-        txType: params.txType,
-        fieldId: cleanFieldId,
-        fieldName: cleanFieldName,
-        itemId: cleanItemId,
+        txType,
+        fieldId: resolvedFieldId,
+        fieldName: resolvedFieldName,
+        itemId: resolvedItemId,
         itemNumber: cleanItemNumber,
         itemName: cleanItemName,
         quantity,
@@ -1251,10 +1317,199 @@ export async function addInventoryTransaction(
     draft.inventory_items = recomputeCurrentStocksInDraft(
       draft.inventory_items,
       draft.inventory_transactions,
-      new Set([cleanItemId])
+      new Set([resolvedItemId])
     );
     return ['inventory_transactions', 'inventory_items'];
   });
+}
+
+export interface BatchTransactionLineInput {
+  itemId?: string;
+  itemNumber: string;
+  itemName: string;
+  quantity: number;
+  unit?: string;
+  unitPrice?: number;
+  qrCode?: string;
+}
+
+export async function addInventoryTransactionsBatch(
+  userId: string,
+  params: {
+    txType: 'IN' | 'OUT';
+    fieldId?: string;
+    fieldName: string;
+    destination: string;
+    picName: string;
+    txDate?: string;
+    notes?: string;
+    lines: BatchTransactionLineInput[];
+  }
+): Promise<{ createdCount: number }> {
+  const uid = requireUserId(userId);
+  const txType = normalizeTxType(params.txType);
+  const cleanFieldName = (params.fieldName || '').trim().slice(0, 100);
+  if (!cleanFieldName) throw new Error('Penempatan Kerja / Field wajib dipilih.');
+
+  const validLines = params.lines.filter(
+    (l) => l.itemNumber.trim() && l.itemName.trim() && Number(l.quantity) > 0
+  );
+  if (validLines.length === 0) {
+    throw new Error('Tambahkan minimal 1 barang dengan jumlah lebih dari 0.');
+  }
+
+  const cleanDestination = (params.destination || '').trim().slice(0, 240);
+  if (txType === 'OUT' && !cleanDestination) {
+    throw new Error('Pilih minimal 1 Tujuan Pemakaian (MP).');
+  }
+  const cleanPic = (params.picName || '').trim().slice(0, 80) || 'Tim E&I';
+  const cleanDate = formatDisplayDate(params.txDate || new Date()).slice(0, 40);
+  const cleanNotes = (params.notes || '').trim().slice(0, 300);
+  const now = nowIsoString();
+
+  await mutateTabs((draft) => {
+    const dirty = new Set<'inventory_fields' | 'inventory_catalog' | 'inventory_items' | 'inventory_transactions'>([
+      'inventory_transactions',
+      'inventory_items',
+    ]);
+
+    let matchedField = draft.inventory_fields.find(
+      (f) => (f.name || '').trim().toLowerCase() === cleanFieldName.toLowerCase()
+    );
+    if (!matchedField) {
+      const newFieldId = (params.fieldId || '').trim() || generateRecordId('fld');
+      matchedField = toSheetRow({
+        id: newFieldId,
+        workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
+        userId: uid,
+        name: cleanFieldName,
+        description: `Field ${cleanFieldName}`,
+        sortOrder: draft.inventory_fields.length + 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      draft.inventory_fields.push(matchedField);
+      dirty.add('inventory_fields');
+    }
+
+    const fieldId = (params.fieldId || '').trim() || matchedField.id;
+    const affectedItemIds = new Set<string>();
+    const pendingDeltaByItemId = new Map<string, number>();
+
+    for (const line of validLines) {
+      const cleanNum = line.itemNumber.trim().slice(0, 80);
+      const cleanName = line.itemName.trim().slice(0, 140);
+      const qty = Math.max(0, Number(line.quantity) || 0);
+      const cleanUnit = (line.unit || 'ea').trim().slice(0, 30) || 'ea';
+      const cleanQr = (line.qrCode || cleanNum).trim().slice(0, 200);
+
+      let matchedItem =
+        (line.itemId ? draft.inventory_items.find((it) => it.id === line.itemId) : undefined) ||
+        draft.inventory_items.find(
+          (it) =>
+            (it.fieldLocation || it.fieldName || '').trim().toLowerCase() ===
+              cleanFieldName.toLowerCase() &&
+            (it.itemNumber || '').trim().toLowerCase() === cleanNum.toLowerCase()
+        );
+
+      if (txType === 'OUT') {
+        if (!matchedItem) {
+          throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+        }
+        const baseAvailable = computeAvailableStockInDraft(
+          draft.inventory_items,
+          draft.inventory_transactions,
+          matchedItem.id
+        );
+        const prevPending = pendingDeltaByItemId.get(matchedItem.id) ?? 0;
+        if (baseAvailable + prevPending - qty < 0) {
+          throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+        }
+        pendingDeltaByItemId.set(matchedItem.id, prevPending - qty);
+      } else if (!matchedItem) {
+        let matchedCat = draft.inventory_catalog.find(
+          (c) => (c.itemNumber || '').trim().toLowerCase() === cleanNum.toLowerCase()
+        );
+        const unitPrice = Math.max(0, Number(line.unitPrice) || 0);
+        if (!matchedCat) {
+          matchedCat = toSheetRow({
+            id: generateRecordId('cat'),
+            workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
+            userId: uid,
+            itemNumber: cleanNum,
+            itemName: cleanName,
+            unit: cleanUnit,
+            unitPrice,
+            qrCode: cleanQr,
+            createdAt: now,
+            updatedAt: now,
+          });
+          draft.inventory_catalog.push(matchedCat);
+          dirty.add('inventory_catalog');
+        }
+        matchedItem = toSheetRow({
+          id: generateRecordId('inv'),
+          workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
+          userId: uid,
+          catalogItemId: matchedCat.id,
+          fieldId,
+          fieldName: cleanFieldName,
+          fieldLocation: cleanFieldName,
+          itemNumber: cleanNum,
+          itemName: matchedCat.itemName || cleanName,
+          initialStock: 0,
+          currentStock: 0,
+          unitPrice: unitPrice > 0 ? unitPrice : parseNum(matchedCat.unitPrice, 0),
+          totalPrice: 0,
+          qrCode: matchedCat.qrCode || cleanQr,
+          unit: matchedCat.unit || cleanUnit,
+          createdAt: now,
+          updatedAt: now,
+        });
+        draft.inventory_items.push(matchedItem);
+      }
+
+      const unitPrice =
+        Number(line.unitPrice) > 0
+          ? Number(line.unitPrice)
+          : parseNum(matchedItem.unitPrice, 0);
+      const totalPrice = qty * unitPrice;
+
+      draft.inventory_transactions.push(
+        toSheetRow({
+          id: generateRecordId('tx'),
+          workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
+          userId: uid,
+          txType,
+          fieldId: matchedItem.fieldId || fieldId,
+          fieldName: (matchedItem.fieldLocation || matchedItem.fieldName || cleanFieldName).trim(),
+          itemId: matchedItem.id,
+          itemNumber: cleanNum,
+          itemName: matchedItem.itemName || cleanName,
+          quantity: qty,
+          unitPrice,
+          totalPrice,
+          destination: cleanDestination || (txType === 'IN' ? 'Warehouse Pusat' : ''),
+          picName: cleanPic,
+          txDate: cleanDate,
+          dailyReportCode: '',
+          notes: cleanNotes,
+          createdAt: now,
+          updatedAt: now,
+        })
+      );
+      affectedItemIds.add(matchedItem.id);
+    }
+
+    draft.inventory_items = recomputeCurrentStocksInDraft(
+      draft.inventory_items,
+      draft.inventory_transactions,
+      affectedItemIds
+    );
+    return Array.from(dirty);
+  });
+
+  return { createdCount: validLines.length };
 }
 
 export async function updateInventoryTransaction(
@@ -1278,19 +1533,33 @@ export async function updateInventoryTransaction(
 ): Promise<void> {
   requireUserId(userId);
   if (!existingTx.id) throw new Error('ID transaksi tidak valid.');
+  const txType = normalizeTxType(params.txType);
   const quantity = Number(params.quantity) || 0;
   if (quantity <= 0) throw new Error('Jumlah barang harus lebih dari 0.');
   const unitPrice = Math.max(0, Number(params.unitPrice) || 0);
   const totalPrice = quantity * unitPrice;
   const cleanItemId = (params.itemId || '').trim().slice(0, 128);
+  const cleanDate = formatDisplayDate(params.txDate || new Date()).slice(0, 40);
   const now = nowIsoString();
 
   await mutateTabs((draft) => {
+    if (txType === 'OUT') {
+      const available = computeAvailableStockInDraft(
+        draft.inventory_items,
+        draft.inventory_transactions,
+        cleanItemId,
+        existingTx.id
+      );
+      if (available - quantity < 0) {
+        throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+      }
+    }
+
     draft.inventory_transactions = draft.inventory_transactions.map((t) =>
       t.id === existingTx.id
         ? {
             ...t,
-            txType: params.txType,
+            txType,
             fieldId: (params.fieldId || '').trim().slice(0, 128),
             fieldName: (params.fieldName || '').trim().slice(0, 100),
             itemId: cleanItemId,
@@ -1299,9 +1568,9 @@ export async function updateInventoryTransaction(
             quantity: String(quantity),
             unitPrice: String(unitPrice),
             totalPrice: String(totalPrice),
-            destination: (params.destination || '').trim().slice(0, 120),
+            destination: (params.destination || '').trim().slice(0, 240),
             picName: (params.picName || '').trim().slice(0, 80) || 'Tim E&I',
-            txDate: (params.txDate || '').trim().slice(0, 40) || formatIndonesianDate(new Date()),
+            txDate: cleanDate,
             dailyReportCode: (params.dailyReportCode ?? existingTx.dailyReportCode ?? '').trim().slice(0, 30),
             notes: (params.notes ?? existingTx.notes ?? '').trim().slice(0, 300),
             updatedAt: now,
@@ -1442,6 +1711,7 @@ export async function importInventoryTransactionsBatch(
     });
 
     const affectedItemIds = new Set<string>();
+    const pendingDeltaByItemId = new Map<string, number>();
 
     validRows.forEach((row) => {
       const cleanField = row.fieldName.slice(0, 100);
@@ -1473,7 +1743,7 @@ export async function importInventoryTransactionsBatch(
       const cleanUnit = (row.unit || 'ea').slice(0, 30) || 'ea';
 
       let catRow = catByLower.get(lowerNum);
-      if (!catRow) {
+      if (!catRow && params.txType !== 'OUT') {
         const catId = generateRecordId('cat');
         catRow = toSheetRow({
           id: catId,
@@ -1493,25 +1763,39 @@ export async function importInventoryTransactionsBatch(
 
       const key = `${lowerField}::${lowerNum}`;
       let itemRow = itemByKey.get(key);
-      if (!itemRow) {
+      if (params.txType === 'OUT') {
+        if (!itemRow) {
+          throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+        }
+        const baseAvailable = computeAvailableStockInDraft(
+          draft.inventory_items,
+          draft.inventory_transactions,
+          itemRow.id
+        );
+        const prevPending = pendingDeltaByItemId.get(itemRow.id) ?? 0;
+        if (baseAvailable + prevPending - row.quantity < 0) {
+          throw new Error(NEGATIVE_STOCK_ERROR_MESSAGE);
+        }
+        pendingDeltaByItemId.set(itemRow.id, prevPending - row.quantity);
+      } else if (!itemRow) {
         const newItemId = generateRecordId('inv');
-        const resolvedUnitPrice = row.unitPrice > 0 ? row.unitPrice : parseNum(catRow.unitPrice, 0);
+        const resolvedUnitPrice = row.unitPrice > 0 ? row.unitPrice : parseNum(catRow?.unitPrice, 0);
         itemRow = toSheetRow({
           id: newItemId,
           workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
           userId: uid,
-          catalogItemId: catRow.id,
+          catalogItemId: catRow?.id || '',
           fieldId: fieldInfo.id,
           fieldName: fieldInfo.name,
           fieldLocation: fieldInfo.name,
           itemNumber: cleanNum,
-          itemName: catRow.itemName || cleanName,
+          itemName: catRow?.itemName || cleanName,
           initialStock: 0,
           currentStock: 0,
           unitPrice: resolvedUnitPrice,
           totalPrice: 0,
-          qrCode: catRow.qrCode || cleanNum,
-          unit: catRow.unit || cleanUnit,
+          qrCode: catRow?.qrCode || cleanNum,
+          unit: catRow?.unit || cleanUnit,
           createdAt: now,
           updatedAt: now,
         });
@@ -1520,7 +1804,7 @@ export async function importInventoryTransactionsBatch(
         createdItemsCount += 1;
       }
 
-      const unitPrice = row.unitPrice > 0 ? row.unitPrice : parseNum(itemRow.unitPrice, 0);
+      const unitPrice = row.unitPrice > 0 ? row.unitPrice : parseNum(itemRow!.unitPrice, 0);
       const totalPrice = row.quantity * unitPrice;
 
       draft.inventory_transactions.push(
@@ -1531,22 +1815,22 @@ export async function importInventoryTransactionsBatch(
           txType: params.txType,
           fieldId: fieldInfo.id,
           fieldName: fieldInfo.name,
-          itemId: itemRow.id,
+          itemId: itemRow!.id,
           itemNumber: cleanNum,
-          itemName: itemRow.itemName || cleanName,
+          itemName: itemRow!.itemName || cleanName,
           quantity: row.quantity,
           unitPrice,
           totalPrice,
-          destination: (row.destination || '-').slice(0, 120),
+          destination: (row.destination || '-').slice(0, 240),
           picName: (row.picName || params.defaultPicName || 'Tim E&I').slice(0, 80),
-          txDate: (row.txDate || formatIndonesianDate(new Date())).slice(0, 40),
+          txDate: formatDisplayDate(row.txDate || formatIndonesianDate(new Date())).slice(0, 40),
           dailyReportCode: row.dailyReportCode?.slice(0, 30) || '',
           notes: row.notes?.slice(0, 300) || '',
           createdAt: now,
           updatedAt: now,
         })
       );
-      affectedItemIds.add(itemRow.id);
+      affectedItemIds.add(itemRow!.id);
       createdTxCount += 1;
     });
 

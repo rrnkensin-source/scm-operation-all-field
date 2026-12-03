@@ -1,29 +1,38 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
-  Boxes,
   Calculator,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   Edit3,
   FileSpreadsheet,
   FileText,
+  Filter,
   Layers,
   Lock,
   MapPin,
+  Mic,
   Package,
   Plus,
   QrCode,
   Search,
+  Square,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
+import logoSinerco from '../assets/logo_sinerco.png';
 import {
   computeInventoryStockSummaries,
+  daysSinceDate,
   formatAtUnitPrice,
+  formatDisplayDate,
   formatDotNumber,
   formatRupiah,
   formatTotalCalc,
@@ -48,11 +57,15 @@ import {
   InventoryTransactionModal,
   QrScanActionModal,
 } from '../components/InventoryModals';
+import { VoiceSearchButton } from '../components/VoiceSearchButton';
+import { matchesSmartSearch, parseVoiceInventoryInstruction } from '../utils/voiceSearch';
 import type {
+  BatchTransactionLineInput,
   ExcelImportStockRow,
   ExcelImportTransactionRow,
   ImportBatchProgress,
 } from '../services/inventoryService';
+import type { InventoryExportScopeTab } from '../utils/reportExporter';
 import { QrCodeModal } from '../components/QrCodeModal';
 import { QrScannerModal } from '../components/QrScannerModal';
 
@@ -66,9 +79,15 @@ interface InventoryPageProps {
   destinations: InventoryDestination[];
   defaultPicName: string;
   preferredDefaultField?: string;
+  initialOpenAction?: 'IN' | 'OUT' | null;
+  onConsumeInitialAction?: () => void;
+  canAdd?: boolean;
   canEdit: boolean;
+  canDelete?: boolean;
   canManageCatalog?: boolean;
   canImportExport?: boolean;
+  canDownloadExport?: boolean;
+  canManageDestinations?: boolean;
   canManagePlacements?: boolean;
   restrictedPlacement?: string | null;
   allowedPlacements?: string[] | null;
@@ -131,6 +150,16 @@ interface InventoryPageProps {
     txDate: string;
     notes: string;
   }) => Promise<void>;
+  onAddTransactionsBatch?: (params: {
+    txType: 'IN' | 'OUT';
+    fieldId?: string;
+    fieldName: string;
+    destination: string;
+    picName: string;
+    txDate: string;
+    notes: string;
+    lines: BatchTransactionLineInput[];
+  }) => Promise<void>;
   onUpdateTransaction: (
     existing: InventoryTransaction,
     params: {
@@ -158,20 +187,32 @@ interface InventoryPageProps {
   onExportInventoryExcel: (
     filteredItems: InventoryItem[],
     filteredTxs: InventoryTransaction[],
-    fieldLabel: string
+    fieldLabel: string,
+    activeTab?: InventoryExportScopeTab,
+    catalogItems?: InventoryCatalogItem[]
   ) => void;
   onExportInventoryPdf: (
     filteredItems: InventoryItem[],
     filteredTxs: InventoryTransaction[],
-    fieldLabel: string
+    fieldLabel: string,
+    activeTab?: InventoryExportScopeTab,
+    catalogItems?: InventoryCatalogItem[]
   ) => void;
-  onDownloadDatabase: () => void;
+  onDownloadDatabase: (fieldFilters?: string[]) => void;
   onImportDatabase: (params: {
     rows: ExcelImportStockRow[];
     syncToAllFields: boolean;
     onProgress?: (progress: ImportBatchProgress) => void;
   }) => Promise<{ createdCount: number; updatedCount: number; createdFieldsCount: number }>;
-  onDownloadTransactionDatabase: (txType: 'IN' | 'OUT', fieldFilter?: string) => void;
+  onDownloadTransactionDatabase: (
+    txType: 'IN' | 'OUT',
+    fieldFilter?: string,
+    extraFilters?: {
+      fieldFilters?: string[];
+      destinationFilters?: string[];
+      picFilters?: string[];
+    }
+  ) => void;
   onImportTransactionDatabase: (params: {
     txType: 'IN' | 'OUT';
     rows: ExcelImportTransactionRow[];
@@ -192,9 +233,15 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
   destinations,
   defaultPicName,
   preferredDefaultField,
+  initialOpenAction = null,
+  onConsumeInitialAction,
+  canAdd,
   canEdit,
+  canDelete,
   canManageCatalog = false,
   canImportExport = false,
+  canDownloadExport = false,
+  canManageDestinations = false,
   canManagePlacements = false,
   restrictedPlacement = null,
   allowedPlacements = null,
@@ -208,6 +255,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
   onUpdateItem,
   onDeleteItem,
   onAddTransaction,
+  onAddTransactionsBatch,
   onUpdateTransaction,
   onDeleteTransaction,
   onAddDestination,
@@ -220,8 +268,14 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
   onDownloadTransactionDatabase,
   onImportTransactionDatabase,
 }) => {
-  const [subTab, setSubTab] = useState<InventorySubTab>('STOCK');
+  const allowAdd = canAdd ?? canEdit;
+  const allowDelete = canDelete ?? canEdit;
+  const canExportDownload = canDownloadExport || canImportExport;
+  const canEditDestinations = canManageDestinations || canManagePlacements;
+  const [subTab, setSubTab] = useState<InventorySubTab>('IN');
   const [selectedFieldFilter, setSelectedFieldFilter] = useState<string>('');
+  const [selectedMultiFields, setSelectedMultiFields] = useState<string[]>([]);
+  const [showMultiFieldSelector, setShowMultiFieldSelector] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(5);
@@ -234,14 +288,39 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [itemPrefill, setItemPrefill] = useState<{ itemNumber: string; qrCode: string } | null>(null);
   const [txModalType, setTxModalType] = useState<'IN' | 'OUT' | null>(null);
+  const [txStartScanner, setTxStartScanner] = useState(false);
   const [editingTx, setEditingTx] = useState<InventoryTransaction | null>(null);
   const [txPreselect, setTxPreselect] = useState<{ itemId?: string; itemNumber?: string } | null>(null);
+  const [dismissedReminderIds, setDismissedReminderIds] = useState<Record<string, boolean>>({});
   const [showDestinationModal, setShowDestinationModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [txImportModalType, setTxImportModalType] = useState<'IN' | 'OUT' | null>(null);
   const [qrViewItem, setQrViewItem] = useState<InventoryItem | null>(null);
   const [showQuickScanner, setShowQuickScanner] = useState(false);
   const [scannedActionCode, setScannedActionCode] = useState<string | null>(null);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceInterim, setVoiceInterim] = useState('');
+  const [voiceFeedback, setVoiceFeedback] = useState<{ type: 'info' | 'error'; text: string } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!voiceFeedback) return;
+    const timer = window.setTimeout(() => setVoiceFeedback(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [voiceFeedback]);
+
+  useEffect(() => {
+    if (!initialOpenAction) return;
+    setSubTab(initialOpenAction);
+    if (allowAdd) {
+      setEditingTx(null);
+      setTxPreselect(null);
+      setTxStartScanner(false);
+      setTxModalType(initialOpenAction);
+    }
+    onConsumeInitialAction?.();
+  }, [initialOpenAction, allowAdd, onConsumeInitialAction]);
 
   const sortedFields = useMemo(() => {
     const base = sortInventoryFields(fields);
@@ -333,9 +412,18 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
     return map;
   }, [sortedItems]);
 
+  const activeFieldFiltersList = useMemo(() => {
+    if (restrictedPlacement?.trim()) return [restrictedPlacement.trim()];
+    if (selectedMultiFields.length > 0) return selectedMultiFields;
+    if (effectiveFieldFilter !== 'ALL') return [effectiveFieldFilter];
+    return [];
+  }, [restrictedPlacement, selectedMultiFields, effectiveFieldFilter]);
+
   const matchesFieldScope = (fieldName: string): boolean => {
-    if (effectiveFieldFilter !== 'ALL') {
-      return fieldName.toLowerCase() === effectiveFieldFilter.toLowerCase();
+    if (activeFieldFiltersList.length > 0) {
+      return activeFieldFiltersList.some(
+        (f) => f.trim().toLowerCase() === fieldName.trim().toLowerCase()
+      );
     }
     if (allowedPlacements && allowedPlacements.length > 0) {
       return allowedPlacements.some((p) => p.trim().toLowerCase() === fieldName.toLowerCase());
@@ -345,16 +433,16 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
 
   const fieldScopedItems = useMemo(
     () => sortedItems.filter((it) => matchesFieldScope(it.fieldName)),
-    [sortedItems, effectiveFieldFilter, allowedPlacements]
+    [sortedItems, activeFieldFiltersList, allowedPlacements]
   );
 
   const fieldScopedTransactions = useMemo(
     () => sortedTransactions.filter((tx) => matchesFieldScope(tx.fieldName)),
-    [sortedTransactions, effectiveFieldFilter, allowedPlacements]
+    [sortedTransactions, activeFieldFiltersList, allowedPlacements]
   );
 
   const exportFieldLabel =
-    effectiveFieldFilter === 'ALL' ? 'Semua Field' : effectiveFieldFilter;
+    activeFieldFiltersList.length > 0 ? activeFieldFiltersList.join(', ') : 'Semua Field';
 
   const matchesFieldAndSearch = (
     fieldName: string,
@@ -365,25 +453,13 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
     if (!matchesFieldScope(fieldName)) {
       return false;
     }
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      fieldName.toLowerCase().includes(q) ||
-      itemNumber.toLowerCase().includes(q) ||
-      itemName.toLowerCase().includes(q) ||
-      extra.toLowerCase().includes(q)
-    );
+    return matchesSmartSearch(searchQuery, fieldName, itemNumber, itemName, extra);
   };
 
   const filteredCatalog = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return sortedCatalog;
-    return sortedCatalog.filter(
-      (c) =>
-        c.itemNumber.toLowerCase().includes(q) ||
-        c.itemName.toLowerCase().includes(q) ||
-        (c.qrCode || '').toLowerCase().includes(q) ||
-        (c.unit || '').toLowerCase().includes(q)
+    if (!searchQuery.trim()) return sortedCatalog;
+    return sortedCatalog.filter((c) =>
+      matchesSmartSearch(searchQuery, c.itemNumber, c.itemName, c.qrCode || '', c.unit || '')
     );
   }, [sortedCatalog, searchQuery]);
 
@@ -537,242 +613,403 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
     setScannedActionCode(decoded.trim());
   };
 
+  // Reminder barang masuk > 7 hari namun Sisa Stock > 0
+  const staleInReminders = useMemo(() => {
+    const seenItems = new Set<string>();
+    const list: Array<{ tx: InventoryTransaction; ageDays: number; sisaStock: number; unit: string }> = [];
+    for (const tx of filteredInTx) {
+      if (dismissedReminderIds[tx.id]) continue;
+      const age = daysSinceDate(tx.txDate);
+      if (age === null || age <= 7) continue;
+      const sum = summaryByItemId.get(tx.itemId);
+      if (!sum || sum.sisaStock <= 0) continue;
+      if (seenItems.has(tx.itemId)) continue;
+      seenItems.add(tx.itemId);
+      list.push({
+        tx,
+        ageDays: age,
+        sisaStock: sum.sisaStock,
+        unit: itemUnitById.get(tx.itemId) || 'ea',
+      });
+    }
+    return list.sort((a, b) => b.ageDays - a.ageDays);
+  }, [filteredInTx, dismissedReminderIds, summaryByItemId, itemUnitById]);
+
+  const activeFieldObj = useMemo(() => {
+    if (effectiveFieldFilter === 'ALL') return null;
+    return (
+      sortedFields.find((f) => f.name.toLowerCase() === effectiveFieldFilter.toLowerCase()) ?? null
+    );
+  }, [sortedFields, effectiveFieldFilter]);
+
+  const subTabLabel = useMemo(() => {
+    switch (subTab) {
+      case 'IN':
+        return 'In (Masuk)';
+      case 'OUT':
+        return 'Out (Keluar)';
+      case 'STOCK':
+        return 'Stock';
+      case 'SISA_STOCK':
+        return 'Sisa Stock';
+      case 'CATALOG':
+        return 'Katalog Master';
+    }
+  }, [subTab]);
+
   const activeTotalLabel =
     effectiveFieldFilter === 'ALL'
-      ? `Total Harga Semua Field (${subTab === 'SISA_STOCK' ? 'Sisa Stock' : subTab})`
-      : `Total Harga Keseluruhan Field ${effectiveFieldFilter} (${subTab === 'SISA_STOCK' ? 'Sisa Stock' : subTab})`;
+      ? `Total Harga Semua Field (${subTabLabel})`
+      : `Total Harga Keseluruhan Field ${effectiveFieldFilter} (${subTabLabel})`;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header Banner */}
-      <div className="rounded-3xl bg-gradient-to-br from-[#0F2C59] via-[#1554B5] to-[#1D6CE0] p-5 text-white shadow-lg">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-white/15 backdrop-blur-xs">
-              <Boxes className="h-6 w-6 text-white" />
+      <div className="rounded-3xl bg-gradient-to-br from-[#1554B5] via-[#2573E8] to-[#0E9F8B] p-4 text-white shadow-lg sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-white p-1.5 shadow-sm">
+              <img
+                src={logoSinerco}
+                alt="Logo Sinerco"
+                className="h-full w-full object-contain"
+              />
             </div>
             <div>
               <div className="text-[11px] font-bold uppercase tracking-wider text-blue-100">
-                SCM &amp; EII Warehouse Control
+                SCM Operation &amp; EII Team • Warehouse Control
               </div>
-              <h2 className="text-xl font-extrabold sm:text-2xl">Inventory Stock, In, Out &amp; Sisa Stock</h2>
-              <p className="mt-1 text-xs text-blue-100/90">
-                Rumus Real-time: <strong className="text-white">Stock + In - Out = Sisa Stock</strong> • Urut: Field → Nomor Barang → Nama Barang
+              <h2 className="text-lg font-extrabold sm:text-xl">Inventory Barang Masuk (In) &amp; Keluar (Out)</h2>
+              <p className="mt-0.5 text-[11px] text-blue-100/90">
+                Rumus Real-time: <strong className="text-white">Stock + In - Out = Sisa Stock</strong>
               </p>
             </div>
           </div>
 
-          {canImportExport && (
+          {canExportDownload && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
-                  onExportInventoryExcel(fieldScopedItems, fieldScopedTransactions, exportFieldLabel)
+                  onExportInventoryExcel(
+                    fieldScopedItems,
+                    fieldScopedTransactions,
+                    exportFieldLabel,
+                    subTab,
+                    sortedCatalog
+                  )
                 }
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-600"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-600"
               >
-                <FileSpreadsheet className="h-4 w-4" />
-                <span>
-                  Export Excel ({effectiveFieldFilter === 'ALL' ? 'Semua Field' : effectiveFieldFilter})
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onExportInventoryPdf(fieldScopedItems, fieldScopedTransactions, exportFieldLabel)
-                }
-                className="inline-flex items-center gap-1.5 rounded-xl bg-white/15 px-3.5 py-2 text-xs font-bold text-white backdrop-blur-xs hover:bg-white/25"
-              >
-                <FileText className="h-4 w-4" />
-                <span>
-                  Export PDF ({effectiveFieldFilter === 'ALL' ? 'Semua Field' : effectiveFieldFilter})
-                </span>
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>
+                    Export Excel ({subTabLabel} • {activeFieldFiltersList.length > 0 ? activeFieldFiltersList.join(', ') : 'Semua'})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportInventoryPdf(
+                      fieldScopedItems,
+                      fieldScopedTransactions,
+                      exportFieldLabel,
+                      subTab,
+                      sortedCatalog
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white/15 px-3 py-1.5 text-xs font-bold text-white backdrop-blur-xs hover:bg-white/25"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>
+                    Export PDF ({subTabLabel} • {activeFieldFiltersList.length > 0 ? activeFieldFiltersList.join(', ') : 'Semua'})
+                  </span>
               </button>
             </div>
           )}
         </div>
+      </div>
 
-        {/* Summary Strip */}
-        <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-          <div className="rounded-2xl bg-white/12 p-3">
-            <div className="text-[10px] font-bold uppercase text-blue-100">Total Item</div>
-            <div className="mt-0.5 text-lg font-extrabold">{filteredSummaries.length}</div>
-          </div>
-          <div className="rounded-2xl bg-white/12 p-3">
-            <div className="text-[10px] font-bold uppercase text-blue-100">Stock Awal</div>
-            <div className="mt-0.5 text-lg font-extrabold">{totals.stockAwal}</div>
-            <div className="text-[10px] font-semibold text-blue-100">{formatRupiah(totals.stockValue)}</div>
-          </div>
-          <div className="rounded-2xl bg-white/12 p-3">
-            <div className="text-[10px] font-bold uppercase text-emerald-200">Barang Masuk (In)</div>
-            <div className="mt-0.5 text-lg font-extrabold text-emerald-200">+{totals.totalIn}</div>
-            <div className="text-[10px] font-semibold text-emerald-100">{formatRupiah(totals.inValue)}</div>
-          </div>
-          <div className="rounded-2xl bg-white/12 p-3">
-            <div className="text-[10px] font-bold uppercase text-amber-200">Barang Keluar (Out)</div>
-            <div className="mt-0.5 text-lg font-extrabold text-amber-200">-{totals.totalOut}</div>
-            <div className="text-[10px] font-semibold text-amber-100">{formatRupiah(totals.outValue)}</div>
-          </div>
-          <div className="col-span-2 rounded-2xl bg-white/18 p-3 sm:col-span-1">
-            <div className="text-[10px] font-bold uppercase text-blue-100">Sisa Stock</div>
-            <div className="mt-0.5 text-lg font-extrabold">{totals.sisaStock}</div>
-            <div className="text-[10px] font-semibold text-blue-100">{formatRupiah(totals.sisaValue)}</div>
+      {/* TOP Primary Navigation: In (Masuk) & Out (Keluar) */}
+      <div className="grid grid-cols-2 gap-2.5 rounded-2xl border border-slate-200 bg-white p-2 shadow-xs">
+        <button
+          type="button"
+          onClick={() => setSubTab('IN')}
+          className={`flex min-h-[48px] items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold transition ${
+            subTab === 'IN'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'border border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100'
+          }`}
+        >
+          <ArrowDownLeft className="h-4 w-4 shrink-0" />
+          <span>In (Masuk)</span>
+          <span
+            className={`rounded-md px-2 py-0.5 text-[11px] ${
+              subTab === 'IN' ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
+            }`}
+          >
+            {filteredInTx.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('OUT')}
+          className={`flex min-h-[48px] items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold transition ${
+            subTab === 'OUT'
+              ? 'bg-[#1554B5] text-white shadow-sm'
+              : 'border border-[#BFD5F8] bg-[#EEF5FF] text-[#1554B5] hover:bg-[#DDEAFF]'
+          }`}
+        >
+          <ArrowUpRight className="h-4 w-4 shrink-0" />
+          <span>Out (Keluar)</span>
+          <span
+            className={`rounded-md px-2 py-0.5 text-[11px] ${
+              subTab === 'OUT' ? 'bg-white/20 text-white' : 'bg-[#DCEAFF] text-[#1554B5]'
+            }`}
+          >
+            {filteredOutTx.length}
+          </span>
+        </button>
+      </div>
+
+      {/* Active bottom-section indicator banner if viewing STOCK / SISA_STOCK / CATALOG */}
+      {(subTab === 'STOCK' || subTab === 'SISA_STOCK' || subTab === 'CATALOG') && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#BFD5F8] bg-[#EEF5FF] px-4 py-2.5 text-xs">
+          <span className="font-extrabold text-[#1554B5]">
+            Sedang menampilkan tab bawah: {subTabLabel}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSubTab('IN')}
+              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+            >
+              Ke In (Masuk)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('OUT')}
+              className="rounded-lg bg-[#1554B5] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#124596]"
+            >
+              Ke Out (Keluar)
+            </button>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Sub-Tabs Navigation (Stock, In, Out, Sisa Stock, Katalog Master) */}
-      <div className="grid grid-cols-2 gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs sm:grid-cols-5">
-        {(
-          [
-            { key: 'STOCK', label: 'Stock', icon: Package, count: filteredItems.length },
-            { key: 'IN', label: 'In (Masuk)', icon: ArrowDownLeft, count: filteredInTx.length },
-            { key: 'OUT', label: 'Out (Keluar)', icon: ArrowUpRight, count: filteredOutTx.length },
-            { key: 'SISA_STOCK', label: 'Sisa Stock', icon: Calculator, count: filteredSummaries.length },
-            { key: 'CATALOG', label: 'Katalog Master', icon: BookOpen, count: filteredCatalog.length },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = subTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              onClick={() => setSubTab(tab.key)}
-              className={`flex items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-xs font-extrabold transition ${
-                active
-                  ? 'bg-[#1554B5] text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-[#162742]'
-              }`}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              <span>{tab.label}</span>
-              <span
-                className={`rounded-md px-1.5 py-0.5 text-[10px] ${
-                  active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {tab.count}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Field Management Strip + Search + Action Bar */}
+      {/* Field Dropdown Selector + Search + Action Bar */}
       <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 inline-flex items-center gap-1 text-xs font-bold text-slate-500">
-              <Layers className="h-3.5 w-3.5 text-[#1554B5]" />
-              Penempatan Kerja / Field:
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex min-w-[240px] flex-1 flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-600">
+              <Layers className="h-4 w-4 text-[#1554B5]" />
+              <span>Penempatan Kerja / Field:</span>
             </span>
+
             {restrictedPlacement ? (
-              <span className="inline-flex items-center gap-1.5 rounded-xl bg-[#1554B5] px-3 py-1.5 text-xs font-bold text-white">
-                <Lock className="h-3 w-3" />
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-[#1554B5] px-3 py-2 text-xs font-bold text-white">
+                <Lock className="h-3.5 w-3.5" />
                 {restrictedPlacement}
               </span>
             ) : (
-              <>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedMultiFields.length > 0 ? 'MULTI' : effectiveFieldFilter}
+                  onChange={(e) => {
+                    setSelectedMultiFields([]);
+                    setSelectedFieldFilter(e.target.value);
+                  }}
+                  className="min-w-[200px] rounded-xl border border-[#BFD5F8] bg-[#EEF5FF]/60 px-3 py-2 text-xs font-extrabold text-[#162742] outline-none focus:border-[#1554B5] focus:bg-white"
+                >
+                  {selectedMultiFields.length > 0 && (
+                    <option value="MULTI">
+                      {selectedMultiFields.length} Field dipilih ({selectedMultiFields.join(', ')})
+                    </option>
+                  )}
+                  <option value="ALL">Semua Field</option>
+                  {sortedFields.map((field) => (
+                    <option key={field.id} value={field.name}>
+                      {field.name}
+                    </option>
+                  ))}
+                </select>
+
                 <button
                   type="button"
-                  onClick={() => setSelectedFieldFilter('ALL')}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
-                    effectiveFieldFilter === 'ALL'
-                      ? 'bg-[#1554B5] text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  onClick={() => setShowMultiFieldSelector((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-2 text-xs font-bold transition ${
+                    showMultiFieldSelector || selectedMultiFields.length > 0
+                      ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                      : 'border-[#BFD5F8] bg-[#EEF5FF] text-[#1554B5] hover:bg-[#DDEAFF]'
                   }`}
                 >
-                  Semua Field
+                  <Filter className="h-3.5 w-3.5" />
+                  <span>Multi-Field{selectedMultiFields.length > 0 ? ` (${selectedMultiFields.length})` : ''}</span>
                 </button>
-                {sortedFields.map((field) => {
-                  const active = effectiveFieldFilter.toLowerCase() === field.name.toLowerCase();
-                  return (
-                    <div key={field.id} className="inline-flex items-center overflow-hidden rounded-xl border border-slate-200">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedFieldFilter(field.name)}
-                        className={`px-3 py-1.5 text-xs font-bold transition ${
-                          active ? 'bg-[#1554B5] text-white' : 'bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {field.name}
-                      </button>
-                      {canManagePlacements && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingField(field);
-                            setShowFieldModal(true);
-                          }}
-                          className={`border-l px-2 py-1.5 text-xs transition ${
-                            active
-                              ? 'border-blue-400 bg-[#124596] text-white'
-                              : 'border-slate-200 bg-slate-50 text-slate-500 hover:text-[#1554B5]'
-                          }`}
-                          title={`Edit Penempatan / Field ${field.name}`}
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-                {canManagePlacements ? (
+
+                {canManagePlacements && activeFieldObj && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingField(activeFieldObj);
+                      setShowFieldModal(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 hover:text-[#1554B5]"
+                    title={`Edit Field ${activeFieldObj.name}`}
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Edit Field</span>
+                  </button>
+                )}
+
+                {canManagePlacements && (
                   <button
                     type="button"
                     onClick={() => {
                       setEditingField(null);
                       setShowFieldModal(true);
                     }}
-                    className="inline-flex items-center gap-1 rounded-xl border border-dashed border-[#1554B5] bg-[#EEF5FF] px-3 py-1.5 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                    className="inline-flex items-center gap-1 rounded-xl border border-dashed border-[#1554B5] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>Tambah Field</span>
                   </button>
-                ) : (
-                  <span className="inline-flex items-center gap-1 rounded-xl bg-slate-100 px-2.5 py-1.5 text-[11px] font-semibold text-slate-500">
-                    <Lock className="h-3 w-3" />
-                    <span>Field mengikuti Penempatan Kerja Tim</span>
-                  </span>
                 )}
-              </>
+              </div>
             )}
           </div>
 
-          {canManagePlacements && (
+          {canEditDestinations && (
             <button
               type="button"
               onClick={() => setShowDestinationModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
             >
               <MapPin className="h-3.5 w-3.5 text-[#1554B5]" />
-              <span>Tujuan Pemakaian (MP)</span>
+              <span>Tujuan Unit (MP)</span>
             </button>
           )}
         </div>
 
+        {!restrictedPlacement && showMultiFieldSelector && (
+          <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF]/70 p-2.5">
+            <span className="mr-1 text-[11px] font-extrabold text-[#1554B5]">Pilih beberapa Field:</span>
+            {sortedFields.map((f) => {
+              const active = selectedMultiFields.some(
+                (s) => s.trim().toLowerCase() === f.name.trim().toLowerCase()
+              );
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedMultiFields((prev) => {
+                      const exists = prev.some(
+                        (s) => s.trim().toLowerCase() === f.name.trim().toLowerCase()
+                      );
+                      return exists
+                        ? prev.filter((s) => s.trim().toLowerCase() !== f.name.trim().toLowerCase())
+                        : [...prev, f.name];
+                    });
+                    setCurrentPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                    active
+                      ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                      : 'border-[#D5E2F4] bg-white text-[#162742] hover:bg-[#EAF2FF]'
+                  }`}
+                >
+                  {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                  <span>{f.name}</span>
+                </button>
+              );
+            })}
+            {selectedMultiFields.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedMultiFields([]);
+                  setCurrentPage(1);
+                }}
+                className="ml-auto text-[11px] font-bold text-[#1554B5] hover:underline"
+              >
+                Reset Multi-Field
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex min-w-[240px] flex-1 items-center gap-2">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
-                value={searchQuery}
+                value={voiceListening && voiceInterim ? voiceInterim : searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari Nomor Barang, Nama Barang, Field, atau QR..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-xs font-semibold text-[#162742] outline-none focus:border-[#1554B5] focus:bg-white"
+                placeholder="Cari Nomor Barang, Nama Barang, Field, atau pakai Suara..."
+                className={`min-h-[38px] w-full rounded-xl border py-2 pl-9 text-xs font-semibold text-[#162742] outline-none ${
+                  searchQuery && !voiceListening ? 'pr-24 sm:pr-28' : 'pr-16 sm:pr-20'
+                } ${
+                  voiceListening
+                    ? 'border-red-300 bg-red-50/40 focus:border-red-400'
+                    : 'border-slate-200 bg-slate-50 focus:border-[#1554B5] focus:bg-white'
+                }`}
               />
+              <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+                {searchQuery && !voiceListening && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    title="Bersihkan pencarian"
+                    className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <VoiceSearchButton
+                  variant="inline"
+                  prompt="Ucapkan nama barang, nomor barang, atau instruksi (misal: sisa stok valve)..."
+                  onListeningChange={(active, interim) => {
+                    setVoiceListening(active);
+                    setVoiceInterim(interim);
+                    if (active) setVoiceFeedback(null);
+                  }}
+                  onError={(msg) => setVoiceFeedback({ type: 'error', text: msg })}
+                  onTranscript={(transcript) => {
+                    const parsed = parseVoiceInventoryInstruction(transcript, {
+                      availableFields: sortedFields.map((f) => f.name),
+                      allowTabAndFieldRouting: true,
+                    });
+                    if (parsed.action === 'CLEAR') {
+                      setSearchQuery('');
+                    } else {
+                      if (parsed.targetTab) {
+                        setSubTab(parsed.targetTab);
+                      }
+                      if (parsed.targetField && !restrictedPlacement) {
+                        setSelectedFieldFilter(parsed.targetField);
+                      }
+                      if (parsed.searchQuery) {
+                        setSearchQuery(parsed.searchQuery);
+                      } else if (!parsed.targetTab && !parsed.targetField) {
+                        setSearchQuery(transcript.trim());
+                      }
+                    }
+                    setVoiceFeedback({ type: 'info', text: parsed.feedbackText });
+                  }}
+                />
+              </div>
             </div>
-            {canEdit && (
+            {allowAdd && (
               <button
                 type="button"
                 onClick={() => setShowQuickScanner(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
-                title="Scan QR Code / input nomor barang lalu pilih Stock Awal, In, atau Out"
+                className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                title="Scan QR / Barcode barang"
               >
                 <QrCode className="h-4 w-4" />
-                <span className="hidden sm:inline">Scan QR</span>
+                <span>Scan Barcode</span>
               </button>
             )}
           </div>
@@ -780,29 +1017,33 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {subTab === 'STOCK' && (
               <>
-                {canImportExport && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={onDownloadDatabase}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
-                      title="Download template/database Stock Excel untuk diisi dan di-import kembali"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>Download Database</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowImportModal(true)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
-                      title="Import daftar barang dari Excel ke Stock"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>Import Excel</span>
-                    </button>
-                  </>
+                {canExportDownload && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDownloadDatabase(
+                        activeFieldFiltersList.length > 0 ? activeFieldFiltersList : undefined
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                    title="Download template/database Stock Excel sesuai filter Field aktif"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download Database</span>
+                  </button>
                 )}
-                {canEdit && (
+                {canImportExport && (
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                    title="Import daftar barang dari Excel ke Stock"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Import Excel</span>
+                  </button>
+                )}
+                {allowAdd && (
                   <button
                     type="button"
                     onClick={() => {
@@ -820,41 +1061,46 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
             )}
             {subTab === 'IN' && (
               <>
-                {canImportExport && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onDownloadTransactionDatabase(
-                          'IN',
-                          effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
-                      title="Download database Barang Masuk (In) Excel untuk diisi dan di-import kembali"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>Download Database</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTxImportModalType('IN')}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
-                      title="Import data Barang Masuk (In) dari file Excel"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>Import Excel</span>
-                    </button>
-                  </>
+                {canExportDownload && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDownloadTransactionDatabase(
+                        'IN',
+                        effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined,
+                        activeFieldFiltersList.length > 0
+                          ? { fieldFilters: activeFieldFiltersList }
+                          : undefined
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                    title="Download database Barang Masuk (In) Excel"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download Database</span>
+                  </button>
                 )}
-                {canEdit && (
+                {canImportExport && (
+                  <button
+                    type="button"
+                    onClick={() => setTxImportModalType('IN')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                    title="Import data Barang Masuk (In) dari file Excel"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Import Excel</span>
+                  </button>
+                )}
+                {allowAdd && (
                   <button
                     type="button"
                     onClick={() => {
                       setEditingTx(null);
+                      setTxPreselect(null);
+                      setTxStartScanner(false);
                       setTxModalType('IN');
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-emerald-700"
                   >
                     <Plus className="h-4 w-4" />
                     <span>Barang Masuk (In)</span>
@@ -864,41 +1110,46 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
             )}
             {subTab === 'OUT' && (
               <>
-                {canImportExport && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onDownloadTransactionDatabase(
-                          'OUT',
-                          effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800 hover:bg-amber-100"
-                      title="Download database Barang Keluar (Out) Excel untuk diisi dan di-import kembali"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>Download Database</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTxImportModalType('OUT')}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
-                      title="Import data Barang Keluar (Out) dari file Excel"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>Import Excel</span>
-                    </button>
-                  </>
+                {canExportDownload && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDownloadTransactionDatabase(
+                        'OUT',
+                        effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined,
+                        activeFieldFiltersList.length > 0
+                          ? { fieldFilters: activeFieldFiltersList }
+                          : undefined
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                    title="Download database Barang Keluar (Out) Excel"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download Database</span>
+                  </button>
                 )}
-                {canEdit && (
+                {canImportExport && (
+                  <button
+                    type="button"
+                    onClick={() => setTxImportModalType('OUT')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                    title="Import data Barang Keluar (Out) dari file Excel"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Import Excel</span>
+                  </button>
+                )}
+                {allowAdd && (
                   <button
                     type="button"
                     onClick={() => {
                       setEditingTx(null);
+                      setTxPreselect(null);
+                      setTxStartScanner(false);
                       setTxModalType('OUT');
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-amber-700"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#1554B5] px-4 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-[#124596]"
                   >
                     <Plus className="h-4 w-4" />
                     <span>Barang Keluar (Out)</span>
@@ -906,12 +1157,14 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                 )}
               </>
             )}
-            {subTab === 'SISA_STOCK' && canEdit && (
+            {subTab === 'SISA_STOCK' && allowAdd && (
               <div className="flex gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setEditingTx(null);
+                    setTxPreselect(null);
+                    setTxStartScanner(false);
                     setTxModalType('IN');
                   }}
                   className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
@@ -923,9 +1176,11 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                   type="button"
                   onClick={() => {
                     setEditingTx(null);
+                    setTxPreselect(null);
+                    setTxStartScanner(false);
                     setTxModalType('OUT');
                   }}
-                  className="inline-flex items-center gap-1 rounded-xl bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700"
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#1554B5] px-3 py-2 text-xs font-bold text-white hover:bg-[#124596]"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>Out</span>
@@ -934,27 +1189,31 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
             )}
             {subTab === 'CATALOG' && (
               <>
+                {canExportDownload && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDownloadDatabase(
+                        activeFieldFiltersList.length > 0 ? activeFieldFiltersList : undefined
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                    title="Download template/database Excel"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download Database</span>
+                  </button>
+                )}
                 {canImportExport && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={onDownloadDatabase}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
-                      title="Download template/database Excel"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>Download Database</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowImportModal(true)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
-                      title="Import massal Katalog Master & Stok Per Field dari Excel"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>Import Excel</span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-2 text-xs font-bold text-[#1554B5] hover:bg-[#DDEAFF]"
+                    title="Import massal Katalog Master & Stok Per Field dari Excel"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Import Excel</span>
+                  </button>
                 )}
                 {canManageCatalog && (
                   <button
@@ -973,7 +1232,117 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
             )}
           </div>
         </div>
+
+        {(voiceListening || voiceFeedback) && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
+              voiceListening
+                ? 'border-red-200 bg-red-50/80 text-red-800'
+                : voiceFeedback?.type === 'error'
+                  ? 'border-amber-200 bg-amber-50 text-amber-800'
+                  : 'border-[#BFD5F8] bg-[#EEF5FF] text-[#1554B5]'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <Mic className={`h-3.5 w-3.5 shrink-0 ${voiceListening ? 'animate-pulse text-red-600' : ''}`} />
+              <span>
+                {voiceListening
+                  ? voiceInterim
+                    ? `Mendengarkan: "${voiceInterim}"`
+                    : 'Mendengarkan... Ucapkan nama/nomor barang atau instruksi (cth: "sisa stok valve", "barang keluar E-001", "field limau")'
+                  : voiceFeedback?.text}
+              </span>
+            </div>
+            {voiceFeedback && !voiceListening && (
+              <button
+                type="button"
+                onClick={() => setVoiceFeedback(null)}
+                className="rounded p-0.5 hover:bg-black/5"
+                title="Tutup info suara"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Export Warning Notice & >7 Days Stale Stock Reminder on IN/OUT */}
+      {(subTab === 'IN' || subTab === 'OUT') && (
+        <div className="space-y-2.5">
+          <div className="flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-[11px] font-semibold text-amber-900">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              Info Export &amp; Database {subTab === 'IN' ? 'In' : 'Out'}: Kolom{' '}
+              <strong>Satuan, Harga Satuan, dan Total Harga</strong> otomatis tidak disertakan saat
+              export Excel/PDF agar file spreadsheet tidak blank atau rusak.
+            </span>
+          </div>
+
+          {subTab === 'IN' && staleInReminders.length > 0 && (
+            <div className="rounded-2xl border border-[#FCD34D] bg-gradient-to-r from-[#FFFBEB] to-[#FEF3C7]/60 p-3.5 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-extrabold text-amber-900">
+                  <Clock className="h-4 w-4 text-amber-700" />
+                  <span>
+                    Reminder Barang Masuk &gt; 7 Hari ({staleInReminders.length} item masih tersisa)
+                  </span>
+                </div>
+                <span className="text-[11px] font-semibold text-amber-800">
+                  Cek apakah barang masih ada di stok atau sudah dipakai
+                </span>
+              </div>
+              <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                {staleInReminders.slice(0, 6).map(({ tx, ageDays, sisaStock, unit }) => (
+                  <div
+                    key={tx.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="whitespace-normal break-words font-extrabold leading-snug text-[#162742]">
+                        <span className="font-mono text-[#1554B5]">{tx.itemNumber}</span> —{' '}
+                        {tx.itemName}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-600">
+                        Masuk: <strong>{formatDisplayDate(tx.txDate)}</strong> ({ageDays} hari lalu) • Sisa:{' '}
+                        <strong className="text-emerald-700">
+                          {sisaStock} {unit}
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {allowAdd && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTx(null);
+                            setTxPreselect({ itemId: tx.itemId });
+                            setTxStartScanner(false);
+                            setSubTab('OUT');
+                            setTxModalType('OUT');
+                          }}
+                          className="rounded-lg bg-[#1554B5] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#124596]"
+                        >
+                          Sudah Dipakai → Out
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDismissedReminderIds((prev) => ({ ...prev, [tx.id]: true }))
+                        }
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-bold text-slate-600 hover:bg-slate-100"
+                      >
+                        Masih Ada
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Tab Content — Consistent Column Order: Field | Nomor Barang | Nama Barang | Jumlah | Harga Satuan | Total Harga */}
       {subTab === 'STOCK' && (
@@ -998,7 +1367,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                     <th className="px-4 py-3 text-right">Harga Satuan</th>
                     <th className="px-4 py-3 text-right">Total Harga</th>
                     <th className="px-4 py-3 text-center">QR Code</th>
-                    {canEdit && <th className="px-4 py-3 text-right">Aksi</th>}
+                    {(canEdit || allowDelete) && <th className="px-4 py-3 text-right">Aksi</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1029,28 +1398,32 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                             <span>+ QR</span>
                           </button>
                         </td>
-                        {canEdit && (
+                        {(canEdit || allowDelete) && (
                           <td className="px-4 py-3 text-right">
                             <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingItem(item);
-                                  setShowItemModal(true);
-                                }}
-                                className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-[#1554B5]"
-                                title="Edit Barang"
-                              >
-                                <Edit3 className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void onDeleteItem(item.id)}
-                                className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-600"
-                                title="Hapus Barang"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingItem(item);
+                                    setShowItemModal(true);
+                                  }}
+                                  className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-[#1554B5]"
+                                  title="Edit Barang"
+                                >
+                                  <Edit3 className="h-4 w-4" />
+                                </button>
+                              )}
+                              {allowDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onDeleteItem(item.id)}
+                                  className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-600"
+                                  title="Hapus Barang"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         )}
@@ -1071,7 +1444,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
               {subTab === 'IN' ? (
                 <ArrowDownLeft className="mx-auto h-10 w-10 text-emerald-300" />
               ) : (
-                <ArrowUpRight className="mx-auto h-10 w-10 text-amber-300" />
+                <ArrowUpRight className="mx-auto h-10 w-10 text-[#93C5FD]" />
               )}
               <p className="mt-2 text-sm font-bold text-slate-600">
                 Belum ada catatan Barang {subTab === 'IN' ? 'Masuk (In)' : 'Keluar (Out)'}
@@ -1094,7 +1467,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                     <th className="px-4 py-3">{subTab === 'OUT' ? 'Tujuan (MP)' : 'Sumber Barang Masuk'}</th>
                     <th className="px-4 py-3 text-right">Sisa Stock</th>
                     <th className="px-4 py-3">Tanggal &amp; PIC</th>
-                    {canEdit && <th className="px-4 py-3 text-right">Aksi</th>}
+                    {(canEdit || allowDelete) && <th className="px-4 py-3 text-right">Aksi</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1109,7 +1482,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                         <td className="px-4 py-3 font-semibold text-[#162742]">{tx.itemName}</td>
                         <td
                           className={`px-4 py-3 text-right font-extrabold ${
-                            tx.txType === 'IN' ? 'text-emerald-700' : 'text-amber-700'
+                            tx.txType === 'IN' ? 'text-emerald-700' : 'text-[#1554B5]'
                           }`}
                         >
                           {tx.txType === 'IN' ? `+${tx.quantity}` : `-${tx.quantity}`} {unitLabel}
@@ -1134,31 +1507,37 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                           {sum ? `${sum.sisaStock} ${unitLabel}` : '-'}
                         </td>
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-[#162742]">{tx.txDate}</div>
+                          <div className="font-semibold text-[#162742]">{formatDisplayDate(tx.txDate)}</div>
                           <div className="text-[11px] text-slate-500">{tx.picName}</div>
                         </td>
-                        {canEdit && (
+                        {(canEdit || allowDelete) && (
                           <td className="px-4 py-3 text-right">
                             <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingTx(tx);
-                                  setTxModalType(tx.txType);
-                                }}
-                                className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-[#1554B5]"
-                                title="Edit Transaksi"
-                              >
-                                <Edit3 className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void onDeleteTransaction(tx.id)}
-                                className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-600"
-                                title="Hapus Transaksi"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingTx(tx);
+                                    setTxPreselect(null);
+                                    setTxStartScanner(false);
+                                    setTxModalType(tx.txType);
+                                  }}
+                                  className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-50 hover:text-[#1554B5]"
+                                  title="Edit Transaksi"
+                                >
+                                  <Edit3 className="h-4 w-4" />
+                                </button>
+                              )}
+                              {allowDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onDeleteTransaction(tx.id)}
+                                  className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-600"
+                                  title="Hapus Transaksi"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         )}
@@ -1195,7 +1574,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                     <th className="px-4 py-3 text-right">Total Harga</th>
                     <th className="px-4 py-3 text-right">Stock</th>
                     <th className="px-4 py-3 text-right text-emerald-700">In (+)</th>
-                    <th className="px-4 py-3 text-right text-amber-700">Out (-)</th>
+                    <th className="px-4 py-3 text-right text-[#1554B5]">Out (-)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1225,7 +1604,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
                         </td>
                         <td className="px-4 py-3 text-right font-bold text-slate-700">{row.stockAwal}</td>
                         <td className="px-4 py-3 text-right font-bold text-emerald-700">+{row.totalIn}</td>
-                        <td className="px-4 py-3 text-right font-bold text-amber-700">-{row.totalOut}</td>
+                        <td className="px-4 py-3 text-right font-bold text-[#1554B5]">-{row.totalOut}</td>
                       </tr>
                     );
                   })}
@@ -1388,6 +1767,52 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
         </div>
       )}
 
+      {/* BOTTOM Sub-Tabs Navigation: Stock, Sisa Stock & Katalog Master */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-2.5 shadow-xs">
+        <div className="mb-2 px-1 text-[11px] font-extrabold uppercase tracking-wide text-slate-500">
+          Master &amp; Rekap Stock Inventory
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {(
+            [
+              { key: 'STOCK', label: 'Stock Awal', icon: Package, count: filteredItems.length },
+              {
+                key: 'SISA_STOCK',
+                label: 'Sisa Stock',
+                icon: Calculator,
+                count: filteredSummaries.length,
+              },
+              { key: 'CATALOG', label: 'Katalog Master', icon: BookOpen, count: filteredCatalog.length },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = subTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setSubTab(tab.key)}
+                className={`flex min-h-[42px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-extrabold transition ${
+                  active
+                    ? 'bg-[#1554B5] text-white shadow-xs'
+                    : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-[#162742]'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{tab.label}</span>
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] ${
+                    active ? 'bg-white/20 text-white' : 'bg-white text-slate-600'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Total Harga Keseluruhan Card (for Stock / In / Out / Sisa Stock) */}
       {subTab !== 'CATALOG' && (
         <div className="rounded-2xl border border-[#BFD5F8] bg-gradient-to-r from-[#EEF5FF] via-white to-[#ECFDF5] p-4 shadow-xs">
@@ -1425,6 +1850,36 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
           )}
         </div>
       )}
+
+      {/* Compact Bottom Summary Strip */}
+      <div className="rounded-2xl border border-[#D5E2F4] bg-white p-2.5 shadow-xs">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+          <div className="rounded-xl border border-slate-100 bg-slate-50/80 px-2.5 py-2">
+            <div className="text-[9px] font-bold uppercase tracking-wide text-slate-500">Total Item</div>
+            <div className="mt-0.5 text-sm font-extrabold text-[#162742]">{filteredSummaries.length}</div>
+          </div>
+          <div className="rounded-xl border border-slate-100 bg-slate-50/80 px-2.5 py-2">
+            <div className="text-[9px] font-bold uppercase tracking-wide text-slate-500">Stok Awal</div>
+            <div className="mt-0.5 text-sm font-extrabold text-[#162742]">{totals.stockAwal}</div>
+            <div className="text-[10px] font-semibold text-slate-500">{formatRupiah(totals.stockValue)}</div>
+          </div>
+          <div className="rounded-xl border border-emerald-100 bg-emerald-50/60 px-2.5 py-2">
+            <div className="text-[9px] font-bold uppercase tracking-wide text-emerald-700">Barang Masuk (In)</div>
+            <div className="mt-0.5 text-sm font-extrabold text-emerald-700">+{totals.totalIn}</div>
+            <div className="text-[10px] font-semibold text-emerald-600">{formatRupiah(totals.inValue)}</div>
+          </div>
+          <div className="rounded-xl border border-[#BFD5F8] bg-[#EEF5FF]/70 px-2.5 py-2">
+            <div className="text-[9px] font-bold uppercase tracking-wide text-[#1554B5]">Barang Keluar (Out)</div>
+            <div className="mt-0.5 text-sm font-extrabold text-[#1554B5]">-{totals.totalOut}</div>
+            <div className="text-[10px] font-semibold text-[#2573E8]">{formatRupiah(totals.outValue)}</div>
+          </div>
+          <div className="col-span-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF]/70 px-2.5 py-2 sm:col-span-1">
+            <div className="text-[9px] font-bold uppercase tracking-wide text-[#1554B5]">Sisa Stock</div>
+            <div className="mt-0.5 text-sm font-extrabold text-[#1554B5]">{totals.sisaStock}</div>
+            <div className="text-[10px] font-semibold text-[#1554B5]/85">{formatRupiah(totals.sisaValue)}</div>
+          </div>
+        </div>
+      </div>
 
       {/* Modals */}
       {showCatalogModal && canManageCatalog && (
@@ -1476,7 +1931,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
           defaultFieldName={effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined}
           prefillItemNumber={itemPrefill?.itemNumber}
           prefillQrCode={itemPrefill?.qrCode}
-          canEdit={canEdit}
+          canEdit={editingItem ? canEdit : allowAdd}
           onSave={async (params) => {
             if (editingItem) {
               await onUpdateItem(editingItem, params);
@@ -1484,9 +1939,13 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
               await onAddItem(params);
             }
           }}
-          onDelete={async (it) => {
-            await onDeleteItem(it.id);
-          }}
+          onDelete={
+            allowDelete
+              ? async (it) => {
+                  await onDeleteItem(it.id);
+                }
+              : undefined
+          }
           onClose={() => {
             setShowItemModal(false);
             setEditingItem(null);
@@ -1503,11 +1962,13 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
           transactions={sortedTransactions}
           destinations={destinations}
           defaultPicName={defaultPicName}
+          preferredFieldName={effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined}
           existingTx={editingTx}
           preselectedItemId={txPreselect?.itemId}
           prefillItemNumber={txPreselect?.itemNumber}
-          canEdit={canEdit}
-          canManageDestinations={canManagePlacements}
+          startScanner={txStartScanner}
+          canEdit={editingTx ? canEdit : allowAdd}
+          canManageDestinations={canEditDestinations}
           onCreateManualItem={onAddItem}
           onAddDestination={onAddDestination}
           onOpenManageDestinations={() => setShowDestinationModal(true)}
@@ -1517,14 +1978,44 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
             } else {
               await onAddTransaction(params);
             }
+            if (
+              effectiveFieldFilter !== 'ALL' &&
+              params.fieldName &&
+              params.fieldName.trim().toLowerCase() !== effectiveFieldFilter.trim().toLowerCase()
+            ) {
+              setSelectedFieldFilter(params.fieldName);
+            }
+            setSearchQuery('');
+            setCurrentPage(1);
           }}
-          onDelete={async (tx) => {
-            await onDeleteTransaction(tx.id);
-          }}
+          onSaveBatch={
+            onAddTransactionsBatch
+              ? async (params) => {
+                  await onAddTransactionsBatch(params);
+                  if (
+                    effectiveFieldFilter !== 'ALL' &&
+                    params.fieldName &&
+                    params.fieldName.trim().toLowerCase() !== effectiveFieldFilter.trim().toLowerCase()
+                  ) {
+                    setSelectedFieldFilter(params.fieldName);
+                  }
+                  setSearchQuery('');
+                  setCurrentPage(1);
+                }
+              : undefined
+          }
+          onDelete={
+            allowDelete
+              ? async (tx) => {
+                  await onDeleteTransaction(tx.id);
+                }
+              : undefined
+          }
           onClose={() => {
             setTxModalType(null);
             setEditingTx(null);
             setTxPreselect(null);
+            setTxStartScanner(false);
           }}
         />
       )}
@@ -1532,7 +2023,7 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
       {showDestinationModal && (
         <InventoryDestinationModal
           destinations={destinations}
-          canEdit={canManagePlacements}
+          canEdit={canEditDestinations}
           onAdd={onAddDestination}
           onUpdate={onUpdateDestination}
           onDelete={onDeleteDestination}
@@ -1542,6 +2033,8 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
 
       {showImportModal && (
         <InventoryImportModal
+          availableFields={sortedFields.map((f) => f.name)}
+          restrictedPlacement={restrictedPlacement}
           onDownloadTemplate={onDownloadDatabase}
           onImportRows={onImportDatabase}
           onClose={() => setShowImportModal(false)}
@@ -1552,10 +2045,29 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({
         <InventoryTransactionImportModal
           txType={txImportModalType}
           restrictedPlacement={restrictedPlacement}
-          onDownloadTemplate={() =>
+          availableFields={sortedFields.map((f) => f.name)}
+          availableDestinations={Array.from(
+            new Set([
+              ...destinations.map((d) => d.name.trim()).filter(Boolean),
+              ...sortedTransactions
+                .filter((t) => t.txType === txImportModalType)
+                .map((t) => (t.destination || '').trim())
+                .filter(Boolean),
+            ])
+          ).sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }))}
+          availablePics={Array.from(
+            new Set(
+              sortedTransactions
+                .filter((t) => t.txType === txImportModalType)
+                .map((t) => (t.picName || '').trim())
+                .filter(Boolean)
+            )
+          ).sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }))}
+          onDownloadTemplate={(filters) =>
             onDownloadTransactionDatabase(
               txImportModalType,
-              effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined
+              effectiveFieldFilter !== 'ALL' ? effectiveFieldFilter : undefined,
+              filters
             )
           }
           onImportRows={onImportTransactionDatabase}

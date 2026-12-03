@@ -5,6 +5,8 @@ import {
   DailyReportCategory,
   DailyReportStatus,
   EiSortHelpers,
+  formatDisplayDate,
+  isAllPlacementValue,
   normalizeWorkPlacement,
   parseWorkPlacementList,
   placementsIntersect,
@@ -135,6 +137,7 @@ export function ActivityPage(props: ActivityPageProps) {
   }, [props.allowedPlacements, props.placementOptions, props.teamMembers]);
 
   const matchesPlacement = (resolvedPlacement: string): boolean => {
+    if (isAllPlacementValue(resolvedPlacement)) return true;
     if (!effectivePlacementFilter || effectivePlacementFilter === 'ALL') {
       if (props.allowedPlacements && props.allowedPlacements.length > 0) {
         return placementsIntersect(props.allowedPlacements.join(', '), resolvedPlacement);
@@ -200,7 +203,14 @@ export function ActivityPage(props: ActivityPageProps) {
     [sortedDaily, effectivePlacementFilter, props.allowedPlacements, memberPlacementMap]
   );
   const dailyDateOptions = useMemo(
-    () => Array.from(new Set(placementMatchedDaily.map((r) => r.workDate).filter(Boolean))),
+    () =>
+      Array.from(
+        new Set(
+          placementMatchedDaily
+            .map((r) => (r.workDate ? formatDisplayDate(r.workDate) : ''))
+            .filter(Boolean)
+        )
+      ),
     [placementMatchedDaily]
   );
   const filteredDaily = useMemo(() => {
@@ -215,7 +225,8 @@ export function ActivityPage(props: ActivityPageProps) {
         cleanTech.toLowerCase() === props.selectedDailyTechFilter.toLowerCase();
       const matchesCat =
         !props.selectedDailyCategoryFilter || rep.category === props.selectedDailyCategoryFilter;
-      const matchesDate = !dailyDateFilter || rep.workDate === dailyDateFilter;
+      const repDateFormatted = rep.workDate ? formatDisplayDate(rep.workDate) : '';
+      const matchesDate = !dailyDateFilter || repDateFormatted === dailyDateFilter;
       return matchesPicQuery && matchesTechChip && matchesCat && matchesDate;
     });
   }, [

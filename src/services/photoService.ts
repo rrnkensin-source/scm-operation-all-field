@@ -1,93 +1,188 @@
-import { auth } from '../firebase/config';
-import { FB_PHOTO_SCHEME } from '../models/eiModels';
-import { hasAccessToken } from './authService';
-import { downloadDriveFileAsDataUrl, uploadJpegToDrive } from './googleSheetsClient';
+import { getActiveUserId } from './authService';
+import {
+  downloadSheetPhotoAsDataUrl,
+  SHEET_PHOTO_SCHEME,
+  uploadCompressedPhotoToSheet,
+} from './googleSheetsClient';
 
-const MAX_PHOTO_DIMENSION_PX = 960;
-const MAX_BASE64_CHARS = 700_000;
+const MAX_SHEET_DATAURL_CHARS = 128_000;
 const photoDataUrlCache = new Map<string, string>();
 
-export function extractPhotoId(uri: string): string | null {
+export function extractSheetPhotoId(uri: string): string | null {
   if (!uri) return null;
-  if (uri.startsWith(FB_PHOTO_SCHEME)) {
-    const id = uri.slice(FB_PHOTO_SCHEME.length).trim();
+  if (uri.startsWith(SHEET_PHOTO_SCHEME)) {
+    const id = uri.slice(SHEET_PHOTO_SCHEME.length).trim();
     return id || null;
   }
-  const driveLinkMatch = /\/file\/d\/([a-zA-Z0-9_-]+)/.exec(uri);
-  if (driveLinkMatch?.[1]) return driveLinkMatch[1];
   return null;
 }
 
-export async function compressImageFileToBase64(file: File): Promise<{ base64: string; dataUrl: string }> {
-  const bitmapOrImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
+function loadImageFromSrc(src: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve(img);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      reject(new Error('Gagal membaca berkas foto.'));
-    };
-    img.src = objectUrl;
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Gagal mendekode gambar.'));
+    img.src = src;
   });
+}
 
-  const srcWidth = bitmapOrImg.naturalWidth || bitmapOrImg.width;
-  const srcHeight = bitmapOrImg.naturalHeight || bitmapOrImg.height;
-  const maxSide = Math.max(srcWidth, srcHeight);
-  const scale = maxSide > MAX_PHOTO_DIMENSION_PX ? MAX_PHOTO_DIMENSION_PX / maxSide : 1;
-  const targetW = Math.max(1, Math.round(srcWidth * scale));
-  const targetH = Math.max(1, Math.round(srcHeight * scale));
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Data foto kosong.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file foto dari perangkat.'));
+    reader.readAsDataURL(file);
+  });
+}
 
-  const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas tidak tersedia untuk kompresi foto.');
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, targetW, targetH);
-  ctx.drawImage(bitmapOrImg, 0, 0, targetW, targetH);
-
-  const qualities = [0.78, 0.68, 0.56, 0.45, 0.35];
-  for (const quality of qualities) {
-    const dataUrl = canvas.toDataURL('image/jpeg', quality);
-    const commaIdx = dataUrl.indexOf(',');
-    const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-    if (base64.length >= 8 && base64.length <= MAX_BASE64_CHARS) {
-      return { base64, dataUrl };
+async function loadDrawableImage(
+  file: File
+): Promise<{
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  cleanup: () => void;
+}> {
+  // 1. Prefer createImageBitmap with resize hints when supported to avoid OOM on 24MP–48MP phone camera photos
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, {
+        resizeWidth: 1280,
+        resizeQuality: 'medium',
+      });
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          cleanup: () => {
+            try {
+              bitmap.close();
+            } catch {
+              // ignore
+            }
+          },
+        };
+      }
+      bitmap.close();
+    } catch {
+      // Fallback safely below (some WebViews don't support resizeWidth option or specific formats)
     }
   }
 
-  const fallbackScale = maxSide > 640 ? 640 / maxSide : 0.7;
-  canvas.width = Math.max(1, Math.round(srcWidth * fallbackScale));
-  canvas.height = Math.max(1, Math.round(srcHeight * fallbackScale));
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(bitmapOrImg, 0, 0, canvas.width, canvas.height);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.45);
-  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-  if (base64.length < 8 || base64.length > MAX_BASE64_CHARS) {
-    throw new Error('Ukuran foto terlalu besar setelah kompresi.');
+  // 2. Try ObjectURL (fast, low memory)
+  let objectUrl: string | null = null;
+  try {
+    objectUrl = URL.createObjectURL(file);
+    const img = await loadImageFromSrc(objectUrl);
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (w > 0 && h > 0) {
+      return {
+        source: img,
+        width: w,
+        height: h,
+        cleanup: () => {
+          if (objectUrl) {
+            try {
+              URL.revokeObjectURL(objectUrl);
+            } catch {
+              // ignore
+            }
+          }
+        },
+      };
+    }
+  } catch {
+    if (objectUrl) {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // ignore
+      }
+    }
   }
-  return { base64, dataUrl };
+
+  // 3. Android WebView content:// URI fallback via FileReader
+  const dataUrl = await readFileAsDataUrl(file);
+  const img = await loadImageFromSrc(dataUrl);
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  if (w <= 0 || h <= 0) {
+    throw new Error('Dimensi gambar tidak valid.');
+  }
+  return {
+    source: img,
+    width: w,
+    height: h,
+    cleanup: () => {},
+  };
+}
+
+async function compressImageForSheetStorage(file: File): Promise<string> {
+  const loaded = await loadDrawableImage(file);
+  try {
+    const srcWidth = loaded.width;
+    const srcHeight = loaded.height;
+    const maxSide = Math.max(srcWidth, srcHeight);
+
+    const dimensionTargets = [720, 560, 420, 320];
+    const qualities = [0.68, 0.54, 0.42, 0.3];
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas tidak tersedia untuk kompresi foto.');
+
+    for (const dim of dimensionTargets) {
+      const scale = maxSide > dim ? dim / maxSide : 1;
+      canvas.width = Math.max(1, Math.round(srcWidth * scale));
+      canvas.height = Math.max(1, Math.round(srcHeight * scale));
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(loaded.source, 0, 0, canvas.width, canvas.height);
+
+      for (const q of qualities) {
+        const dataUrl = canvas.toDataURL('image/jpeg', q);
+        if (dataUrl.length <= MAX_SHEET_DATAURL_CHARS) {
+          return dataUrl;
+        }
+      }
+    }
+
+    const fallbackUrl = canvas.toDataURL('image/jpeg', 0.24);
+    if (fallbackUrl.length <= MAX_SHEET_DATAURL_CHARS) {
+      return fallbackUrl;
+    }
+    canvas.width = Math.max(1, Math.round(canvas.width * 0.7));
+    canvas.height = Math.max(1, Math.round(canvas.height * 0.7));
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(loaded.source, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.25);
+  } finally {
+    loaded.cleanup();
+  }
 }
 
 export async function uploadPhotoToDrive(file: File): Promise<string> {
-  const uid = auth.currentUser?.uid;
-  if (!uid || !hasAccessToken()) {
-    throw new Error('Silakan masuk dengan Google terlebih dahulu untuk mengunggah foto ke Drive.');
+  const uid = getActiveUserId();
+  if (!uid) {
+    throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu sebelum mengunggah foto.');
   }
 
-  const { base64, dataUrl } = await compressImageFileToBase64(file);
-  const fileName = `scm_eii_${Date.now()}_${Math.random().toString(16).slice(2, 8)}.jpg`;
-  const driveFileId = await uploadJpegToDrive(base64, fileName);
-  photoDataUrlCache.set(driveFileId, dataUrl);
-  return `${FB_PHOTO_SCHEME}${driveFileId}`;
+  const sheetDataUrl = await compressImageForSheetStorage(file);
+  const sheetPhotoId = await uploadCompressedPhotoToSheet(sheetDataUrl);
+  const uri = `${SHEET_PHOTO_SCHEME}${sheetPhotoId}`;
+  photoDataUrlCache.set(uri, sheetDataUrl);
+  return uri;
 }
 
-// Keep alias so any existing callers work seamlessly
 export const uploadPhotoToFirestore = uploadPhotoToDrive;
 
 export async function resolvePhotoUrl(uri: string): Promise<string | null> {
@@ -97,19 +192,17 @@ export async function resolvePhotoUrl(uri: string): Promise<string | null> {
     return trimmed;
   }
 
-  const fileId = extractPhotoId(trimmed);
-  if (fileId) {
-    const cached = photoDataUrlCache.get(fileId);
+  const sheetPhotoId = extractSheetPhotoId(trimmed);
+  if (sheetPhotoId) {
+    const cached = photoDataUrlCache.get(trimmed) || photoDataUrlCache.get(sheetPhotoId);
     if (cached) return cached;
-    if (!hasAccessToken()) return null;
     try {
-      const dataUrl = await downloadDriveFileAsDataUrl(fileId);
+      const dataUrl = await downloadSheetPhotoAsDataUrl(sheetPhotoId);
       if (dataUrl) {
-        photoDataUrlCache.set(fileId, dataUrl);
+        photoDataUrlCache.set(trimmed, dataUrl);
       }
       return dataUrl;
-    } catch (error) {
-      console.warn(`Gagal memuat foto Google Drive (${fileId}):`, error);
+    } catch {
       return null;
     }
   }

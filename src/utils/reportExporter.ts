@@ -5,6 +5,7 @@ import {
   computeInventoryStockSummaries,
   EiSortHelpers,
   formatDailyTimeRange,
+  formatDisplayDate,
   formatIndonesianDate,
   formatRupiah,
   parseUnitStatusState,
@@ -13,12 +14,14 @@ import {
   resolveBeforePhotos,
   resolveDailyReportPhotos,
   sanitizePersonNameOnly,
+  sortInventoryCatalog,
   sortInventoryItems,
   sortInventoryTransactions,
   sortUnitStatuses,
   UnitStatusState,
   type BriefingNotice,
   type DailyWorkReport,
+  type InventoryCatalogItem,
   type InventoryField,
   type InventoryItem,
   type InventoryTransaction,
@@ -53,10 +56,14 @@ export function exportReportsToExcel(params: {
   scmJobs: ScmJob[];
   dailyWorkReports: DailyWorkReport[];
   briefings: BriefingNotice[];
+  filterLabel?: string;
   now?: Date;
 }): string {
   const now = params.now || new Date();
-  const reportTitle = buildReportTitle(now);
+  const cleanFilter = (params.filterLabel || '').trim();
+  const reportTitle = cleanFilter
+    ? `${buildReportTitle(now)} (${cleanFilter})`
+    : buildReportTitle(now);
   const fileName = buildExportFileName('xlsx', now);
 
   const sortedWorkOrders = EiSortHelpers.sortWorkOrders(params.workOrders);
@@ -186,9 +193,11 @@ export function exportReportsToPdf(params: {
   scmJobs: ScmJob[];
   dailyWorkReports: DailyWorkReport[];
   briefings: BriefingNotice[];
+  filterLabel?: string;
   now?: Date;
 }): string {
   const now = params.now || new Date();
+  const cleanFilter = (params.filterLabel || '').trim();
   const reportTitle = buildReportTitle(now);
   const fileName = buildExportFileName('pdf', now);
 
@@ -203,20 +212,24 @@ export function exportReportsToPdf(params: {
 
   // Header Banner
   doc.setFillColor(21, 84, 181);
-  doc.roundedRect(margin, 24, pageWidth - margin * 2, 54, 8, 8, 'F');
+  doc.roundedRect(margin, 24, pageWidth - margin * 2, cleanFilter ? 66 : 54, 8, 8, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(14);
   doc.setFont('helvetica', 'bold');
-  doc.text(reportTitle, margin + 14, 46);
+  doc.text(reportTitle, margin + 14, 44);
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.text(
     `LAPORAN HARIAN SCM DAN EII TEAM  •  EII: ${sortedWorkOrders.length} | SCM: ${sortedScmJobs.length} | Harian: ${sortedDailyReports.length} | Briefing: ${sortedBriefings.length}`,
     margin + 14,
-    64
+    62
   );
+  if (cleanFilter) {
+    doc.setFontSize(7.5);
+    doc.text(`Filter: ${cleanFilter.slice(0, 115)}`, margin + 14, 78);
+  }
 
-  let currentY = 96;
+  let currentY = cleanFilter ? 106 : 96;
 
   // Section 1: EII Work
   doc.setTextColor(22, 39, 66);
@@ -385,174 +398,216 @@ function groupByFieldName<T extends { fieldName: string }>(rows: T[]): Array<[st
   );
 }
 
+export type InventoryExportScopeTab =
+  | 'STOCK'
+  | 'IN'
+  | 'OUT'
+  | 'SISA_STOCK'
+  | 'CATALOG'
+  | 'ALL';
+
+const INV_TAB_LABEL: Record<InventoryExportScopeTab, string> = {
+  ALL: 'Lengkap',
+  STOCK: 'Stock',
+  IN: 'In (Masuk)',
+  OUT: 'Out (Keluar)',
+  SISA_STOCK: 'Sisa Stock',
+  CATALOG: 'Katalog Master',
+};
+
 export function exportInventoryToExcel(params: {
   items: InventoryItem[];
   transactions: InventoryTransaction[];
   fieldScopeLabel?: string;
+  activeTab?: InventoryExportScopeTab;
+  catalogItems?: InventoryCatalogItem[];
   now?: Date;
 }): string {
   const now = params.now || new Date();
+  const activeTab: InventoryExportScopeTab = params.activeTab || 'ALL';
   const cleanScope = (params.fieldScopeLabel || '').trim();
-  const isSingleField = Boolean(cleanScope && cleanScope.toLowerCase() !== 'semua field');
-  const safeScopeFile = cleanScope.replace(/[\\/:*?"<>|]/g, '-');
-  const title = isSingleField
-    ? `Export Inventory Field ${cleanScope} - ${formatReportTimestamp(now)}`
-    : `Export Inventory SCM & EII - ${formatReportTimestamp(now)}`;
+  const isFilteredScope = Boolean(cleanScope && cleanScope.toLowerCase() !== 'semua field');
+  const safeScopeFile = cleanScope.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60);
+  const tabLabel = INV_TAB_LABEL[activeTab];
+  const titleScope = isFilteredScope ? cleanScope : 'Semua Field';
+  const title =
+    activeTab === 'ALL'
+      ? `Export Inventory (${titleScope}) - ${formatReportTimestamp(now)}`
+      : `Export Inventory ${tabLabel} (${titleScope}) - ${formatReportTimestamp(now)}`;
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
-  const fileName = isSingleField
-    ? `Export Inventory - ${safeScopeFile} ${safeStamp}.xlsx`
-    : `Export Inventory ${safeStamp}.xlsx`;
-  const grandScopeCol = isSingleField ? cleanScope.toUpperCase() : 'SEMUA FIELD';
-  const grandSuffix = isSingleField ? `FIELD ${cleanScope.toUpperCase()}` : 'KESELURUHAN';
+  const filePrefix =
+    activeTab === 'ALL' ? 'Export Inventory' : `Export Inventory ${tabLabel.replace(/[()]/g, '').trim()}`;
+  const fileName = isFilteredScope
+    ? `${filePrefix} - ${safeScopeFile} ${safeStamp}.xlsx`
+    : `${filePrefix} ${safeStamp}.xlsx`;
+  const grandScopeCol = isFilteredScope ? cleanScope.toUpperCase() : 'SEMUA FIELD';
+  const grandSuffix = isFilteredScope ? cleanScope.toUpperCase() : 'KESELURUHAN';
 
   const sortedItems = sortInventoryItems(params.items);
   const sortedTxs = sortInventoryTransactions(params.transactions);
   const summaries = computeInventoryStockSummaries(sortedItems, sortedTxs);
   const inTxs = sortedTxs.filter((t) => t.txType === 'IN');
   const outTxs = sortedTxs.filter((t) => t.txType === 'OUT');
-  const unitByItemId = new Map<string, string>();
-  sortedItems.forEach((it) => unitByItemId.set(it.id, it.unit || 'ea'));
 
   const wb = XLSX.utils.book_new();
+  const shouldInclude = (tab: Exclude<InventoryExportScopeTab, 'ALL'>) =>
+    activeTab === 'ALL' ? tab !== 'CATALOG' : activeTab === tab;
 
-  // Sheet 1: Sisa Stock (Stock + In - Out = Sisa Stock) grouped by Field
-  const sisaRows: (string | number)[][] = [
-    [title],
-    ['Rumus: Stock + In - Out = Sisa Stock (Urut per Field -> Nomor Barang -> Nama Barang)'],
-    ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah (Sisa Stock)', 'Harga Satuan', 'Total Harga', 'Stock', 'In (+)', 'Out (-)'],
-  ];
-  let grandTotalSisa = 0;
-  for (const [fieldName, group] of groupByFieldName(summaries)) {
-    let fieldSubtotal = 0;
-    for (const s of group) {
-      const unit = s.item.unit || 'ea';
-      fieldSubtotal += s.sisaTotalValue;
-      sisaRows.push([
-        s.fieldName,
-        s.itemNumber,
-        s.itemName,
-        `${s.sisaStock} ${unit}`,
-        s.unitPrice,
-        s.sisaTotalValue,
-        s.stockAwal,
-        s.totalIn,
-        s.totalOut,
-      ]);
+  // Sheet: Sisa Stock (Stock + In - Out = Sisa Stock) grouped by Field
+  if (shouldInclude('SISA_STOCK')) {
+    const sisaRows: (string | number)[][] = [
+      [title],
+      ['Rumus: Stock + In - Out = Sisa Stock (Urut per Field -> Nomor Barang -> Nama Barang)'],
+      ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah (Sisa Stock)', 'Harga Satuan', 'Total Harga', 'Stock', 'In (+)', 'Out (-)'],
+    ];
+    let grandTotalSisa = 0;
+    for (const [fieldName, group] of groupByFieldName(summaries)) {
+      let fieldSubtotal = 0;
+      for (const s of group) {
+        const unit = s.item.unit || 'ea';
+        fieldSubtotal += s.sisaTotalValue;
+        sisaRows.push([
+          s.fieldName,
+          s.itemNumber,
+          s.itemName,
+          `${s.sisaStock} ${unit}`,
+          s.unitPrice,
+          s.sisaTotalValue,
+          s.stockAwal,
+          s.totalIn,
+          s.totalOut,
+        ]);
+      }
+      grandTotalSisa += fieldSubtotal;
+      sisaRows.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', fieldSubtotal, '', '', '']);
     }
-    grandTotalSisa += fieldSubtotal;
-    sisaRows.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', fieldSubtotal, '', '', '']);
+    sisaRows.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (SISA STOCK)`, '', '', grandTotalSisa, '', '', '']);
+    const wsSisa = XLSX.utils.aoa_to_sheet(sisaRows);
+    wsSisa['!cols'] = [
+      { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 18 },
+      { wch: 18 }, { wch: 20 }, { wch: 10 }, { wch: 10 }, { wch: 10 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsSisa, 'Sisa Stock');
   }
-  sisaRows.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (SISA STOCK)`, '', '', grandTotalSisa, '', '', '']);
-  const wsSisa = XLSX.utils.aoa_to_sheet(sisaRows);
-  wsSisa['!cols'] = [
-    { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 18 },
-    { wch: 18 }, { wch: 20 }, { wch: 10 }, { wch: 10 }, { wch: 10 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsSisa, 'Sisa Stock');
 
-  // Sheet 2: Stock Awal grouped by Field
-  const stockRows: (string | number)[][] = [
-    [title],
-    ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga', 'Kode QR'],
-  ];
-  let grandTotalStock = 0;
-  for (const [fieldName, group] of groupByFieldName(sortedItems)) {
-    let fieldSubtotal = 0;
-    for (const it of group) {
-      const rowTotal = it.totalPrice || it.initialStock * it.unitPrice;
-      fieldSubtotal += rowTotal;
-      stockRows.push([
-        it.fieldName,
-        it.itemNumber,
-        it.itemName,
-        `${it.initialStock} ${it.unit || 'ea'}`,
-        it.unitPrice,
-        rowTotal,
-        it.qrCode || it.itemNumber,
-      ]);
+  // Sheet: Stock Awal grouped by Field
+  if (shouldInclude('STOCK')) {
+    const stockRows: (string | number)[][] = [
+      [title],
+      ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga', 'Kode QR'],
+    ];
+    let grandTotalStock = 0;
+    for (const [fieldName, group] of groupByFieldName(sortedItems)) {
+      let fieldSubtotal = 0;
+      for (const it of group) {
+        const rowTotal = it.totalPrice || it.initialStock * it.unitPrice;
+        fieldSubtotal += rowTotal;
+        stockRows.push([
+          it.fieldName,
+          it.itemNumber,
+          it.itemName,
+          `${it.initialStock} ${it.unit || 'ea'}`,
+          it.unitPrice,
+          rowTotal,
+          it.qrCode || it.itemNumber,
+        ]);
+      }
+      grandTotalStock += fieldSubtotal;
+      stockRows.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', fieldSubtotal, '']);
     }
-    grandTotalStock += fieldSubtotal;
-    stockRows.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', fieldSubtotal, '']);
+    stockRows.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (STOCK)`, '', '', grandTotalStock, '']);
+    const wsStock = XLSX.utils.aoa_to_sheet(stockRows);
+    wsStock['!cols'] = [
+      { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 14 },
+      { wch: 18 }, { wch: 20 }, { wch: 22 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsStock, 'Stock');
   }
-  stockRows.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (STOCK)`, '', '', grandTotalStock, '']);
-  const wsStock = XLSX.utils.aoa_to_sheet(stockRows);
-  wsStock['!cols'] = [
-    { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 14 },
-    { wch: 18 }, { wch: 20 }, { wch: 22 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsStock, 'Stock');
 
-  // Sheet 3: Barang Masuk (In) grouped by Field
-  const inRows: (string | number)[][] = [
-    [title],
-    ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga', 'Sumber / Keterangan', 'Tanggal', 'PIC', 'Ref Laporan'],
-  ];
-  let grandTotalIn = 0;
-  for (const [fieldName, group] of groupByFieldName(inTxs)) {
-    let fieldSubtotal = 0;
-    for (const tx of group) {
-      const unit = unitByItemId.get(tx.itemId) || 'ea';
-      const rowTotal = tx.totalPrice || tx.quantity * tx.unitPrice;
-      fieldSubtotal += rowTotal;
-      inRows.push([
-        tx.fieldName,
-        tx.itemNumber,
-        tx.itemName,
-        `${tx.quantity} ${unit}`,
-        tx.unitPrice,
-        rowTotal,
-        tx.destination || '-',
-        tx.txDate,
-        tx.picName,
-        tx.dailyReportCode || '-',
-      ]);
+  // Sheet: Barang Masuk (In) grouped by Field — WITHOUT Satuan, Harga Satuan, Total Harga
+  if (shouldInclude('IN')) {
+    const inRows: (string | number)[][] = [
+      [title],
+      ['Catatan: Kolom Satuan, Harga Satuan, dan Total Harga tidak disertakan agar file tetap terbaca baik.'],
+      ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Sumber Barang Masuk', 'Tanggal', 'PIC', 'Ref Laporan', 'Catatan'],
+    ];
+    for (const [fieldName, group] of groupByFieldName(inTxs)) {
+      let totalQty = 0;
+      for (const tx of group) {
+        totalQty += tx.quantity;
+        inRows.push([
+          tx.fieldName,
+          tx.itemNumber,
+          tx.itemName,
+          tx.quantity,
+          tx.destination || '-',
+          formatDisplayDate(tx.txDate),
+          tx.picName,
+          tx.dailyReportCode || '-',
+          tx.notes || '',
+        ]);
+      }
+      inRows.push([fieldName, '', `TOTAL QTY FIELD ${fieldName.toUpperCase()}`, totalQty, '', '', '', '', '']);
     }
-    grandTotalIn += fieldSubtotal;
-    inRows.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', fieldSubtotal, '', '', '', '']);
+    const wsIn = XLSX.utils.aoa_to_sheet(inRows);
+    wsIn['!cols'] = [
+      { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 12 },
+      { wch: 24 }, { wch: 15 }, { wch: 18 }, { wch: 14 }, { wch: 26 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsIn, 'In (Masuk)');
   }
-  inRows.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (IN)`, '', '', grandTotalIn, '', '', '', '']);
-  const wsIn = XLSX.utils.aoa_to_sheet(inRows);
-  wsIn['!cols'] = [
-    { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 14 },
-    { wch: 18 }, { wch: 20 }, { wch: 22 }, { wch: 15 }, { wch: 18 }, { wch: 14 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsIn, 'In (Masuk)');
 
-  // Sheet 4: Barang Keluar (Out) grouped by Field
-  const outRows: (string | number)[][] = [
-    [title],
-    ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga', 'Tujuan Pemakaian', 'Tanggal', 'PIC', 'Ref Laporan'],
-  ];
-  let grandTotalOut = 0;
-  for (const [fieldName, group] of groupByFieldName(outTxs)) {
-    let fieldSubtotal = 0;
-    for (const tx of group) {
-      const unit = unitByItemId.get(tx.itemId) || 'ea';
-      const rowTotal = tx.totalPrice || tx.quantity * tx.unitPrice;
-      fieldSubtotal += rowTotal;
-      outRows.push([
-        tx.fieldName,
-        tx.itemNumber,
-        tx.itemName,
-        `${tx.quantity} ${unit}`,
-        tx.unitPrice,
-        rowTotal,
-        tx.destination || '-',
-        tx.txDate,
-        tx.picName,
-        tx.dailyReportCode || '-',
-      ]);
+  // Sheet: Barang Keluar (Out) grouped by Field — WITHOUT Satuan, Harga Satuan, Total Harga
+  if (shouldInclude('OUT')) {
+    const outRows: (string | number)[][] = [
+      [title],
+      ['Catatan: Kolom Satuan, Harga Satuan, dan Total Harga tidak disertakan agar file tetap terbaca baik.'],
+      ['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Tujuan Pemakaian (MP)', 'Tanggal', 'PIC', 'Ref Laporan', 'Catatan'],
+    ];
+    for (const [fieldName, group] of groupByFieldName(outTxs)) {
+      let totalQty = 0;
+      for (const tx of group) {
+        totalQty += tx.quantity;
+        outRows.push([
+          tx.fieldName,
+          tx.itemNumber,
+          tx.itemName,
+          tx.quantity,
+          tx.destination || '-',
+          formatDisplayDate(tx.txDate),
+          tx.picName,
+          tx.dailyReportCode || '-',
+          tx.notes || '',
+        ]);
+      }
+      outRows.push([fieldName, '', `TOTAL QTY FIELD ${fieldName.toUpperCase()}`, totalQty, '', '', '', '', '']);
     }
-    grandTotalOut += fieldSubtotal;
-    outRows.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', fieldSubtotal, '', '', '', '']);
+    const wsOut = XLSX.utils.aoa_to_sheet(outRows);
+    wsOut['!cols'] = [
+      { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 12 },
+      { wch: 26 }, { wch: 15 }, { wch: 18 }, { wch: 14 }, { wch: 26 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsOut, 'Out (Keluar)');
   }
-  outRows.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (OUT)`, '', '', grandTotalOut, '', '', '', '']);
-  const wsOut = XLSX.utils.aoa_to_sheet(outRows);
-  wsOut['!cols'] = [
-    { wch: 20 }, { wch: 18 }, { wch: 32 }, { wch: 14 },
-    { wch: 18 }, { wch: 20 }, { wch: 22 }, { wch: 15 }, { wch: 18 }, { wch: 14 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsOut, 'Out (Keluar)');
+
+  // Sheet: Katalog Master
+  if (shouldInclude('CATALOG')) {
+    const sortedCat = sortInventoryCatalog(params.catalogItems || []);
+    const catRows: (string | number)[][] = [
+      [title],
+      ['Nomor Barang', 'Nama Barang', 'Satuan', 'Harga Satuan', 'Kode QR'],
+      ...sortedCat.map((c) => [
+        c.itemNumber,
+        c.itemName,
+        c.unit || 'ea',
+        c.unitPrice,
+        c.qrCode || c.itemNumber,
+      ]),
+    ];
+    const wsCat = XLSX.utils.aoa_to_sheet(catRows);
+    wsCat['!cols'] = [{ wch: 18 }, { wch: 34 }, { wch: 12 }, { wch: 18 }, { wch: 22 }];
+    XLSX.utils.book_append_sheet(wb, wsCat, 'Katalog Master');
+  }
 
   XLSX.writeFile(wb, fileName);
   return fileName;
@@ -562,29 +617,36 @@ export function exportInventoryToPdf(params: {
   items: InventoryItem[];
   transactions: InventoryTransaction[];
   fieldScopeLabel?: string;
+  activeTab?: InventoryExportScopeTab;
+  catalogItems?: InventoryCatalogItem[];
   now?: Date;
 }): string {
   const now = params.now || new Date();
+  const activeTab: InventoryExportScopeTab = params.activeTab || 'ALL';
   const cleanScope = (params.fieldScopeLabel || '').trim();
-  const isSingleField = Boolean(cleanScope && cleanScope.toLowerCase() !== 'semua field');
-  const safeScopeFile = cleanScope.replace(/[\\/:*?"<>|]/g, '-');
-  const title = isSingleField
-    ? `EXPORT INVENTORY — FIELD ${cleanScope.toUpperCase()}`
-    : `EXPORT INVENTORY — SEMUA FIELD`;
+  const isFilteredScope = Boolean(cleanScope && cleanScope.toLowerCase() !== 'semua field');
+  const safeScopeFile = cleanScope.replace(/[\\/:*?"<>|]/g, '-').slice(0, 60);
+  const tabLabel = INV_TAB_LABEL[activeTab];
+  const scopeText = isFilteredScope ? cleanScope.toUpperCase() : 'SEMUA FIELD';
+  const title =
+    activeTab === 'ALL'
+      ? `EXPORT INVENTORY — ${scopeText}`
+      : `EXPORT INVENTORY ${tabLabel.toUpperCase()} — ${scopeText}`;
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
-  const fileName = isSingleField
-    ? `Export Inventory - ${safeScopeFile} ${safeStamp}.pdf`
-    : `Export Inventory ${safeStamp}.pdf`;
-  const grandScopeCol = isSingleField ? cleanScope.toUpperCase() : 'SEMUA FIELD';
-  const grandSuffix = isSingleField ? `FIELD ${cleanScope.toUpperCase()}` : 'KESELURUHAN';
+  const filePrefix =
+    activeTab === 'ALL' ? 'Export Inventory' : `Export Inventory ${tabLabel.replace(/[()]/g, '').trim()}`;
+  const fileName = isFilteredScope
+    ? `${filePrefix} - ${safeScopeFile} ${safeStamp}.pdf`
+    : `${filePrefix} ${safeStamp}.pdf`;
+  const grandScopeCol = isFilteredScope ? cleanScope.toUpperCase() : 'SEMUA FIELD';
+  const grandSuffix = isFilteredScope ? cleanScope.toUpperCase() : 'KESELURUHAN';
 
   const sortedItems = sortInventoryItems(params.items);
   const sortedTxs = sortInventoryTransactions(params.transactions);
   const summaries = computeInventoryStockSummaries(sortedItems, sortedTxs);
   const inTxs = sortedTxs.filter((t) => t.txType === 'IN');
   const outTxs = sortedTxs.filter((t) => t.txType === 'OUT');
-  const unitByItemId = new Map<string, string>();
-  sortedItems.forEach((it) => unitByItemId.set(it.id, it.unit || 'ea'));
+  const sortedCat = sortInventoryCatalog(params.catalogItems || []);
 
   const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -599,196 +661,225 @@ export function exportInventoryToPdf(params: {
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.text(
-    `Rumus: Stock + In - Out = Sisa Stock  •  Tanggal Cetak: ${formatReportTimestamp(now)}  •  Total Item: ${summaries.length}  |  In: ${inTxs.length}  |  Out: ${outTxs.length}`,
+    `Rumus: Stock + In - Out = Sisa Stock  •  Tanggal Cetak: ${formatReportTimestamp(now)}  •  Tab: ${tabLabel}`,
     margin + 14,
     58
   );
 
   let currentY = 88;
+  const shouldInclude = (tab: Exclude<InventoryExportScopeTab, 'ALL'>) =>
+    activeTab === 'ALL' ? tab !== 'CATALOG' : activeTab === tab;
 
   // Section 1: Stock Awal per Field
-  doc.setTextColor(22, 39, 66);
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.text('1. DATA STOCK AWAL INVENTORY (PER FIELD)', margin, currentY);
+  if (shouldInclude('STOCK')) {
+    doc.setTextColor(22, 39, 66);
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text('DATA STOCK AWAL INVENTORY (PER FIELD)', margin, currentY);
 
-  const stockBody: (string | number)[][] = [];
-  let grandTotalStock = 0;
-  for (const [fieldName, group] of groupByFieldName(sortedItems)) {
-    let fieldSubtotal = 0;
-    for (const it of group) {
-      const rowTotal = it.totalPrice || it.initialStock * it.unitPrice;
-      fieldSubtotal += rowTotal;
-      stockBody.push([
-        it.fieldName,
-        it.itemNumber,
-        it.itemName,
-        `${it.initialStock} ${it.unit || 'ea'}`,
-        formatRupiah(it.unitPrice),
-        formatRupiah(rowTotal),
-      ]);
+    const stockBody: (string | number)[][] = [];
+    let grandTotalStock = 0;
+    for (const [fieldName, group] of groupByFieldName(sortedItems)) {
+      let fieldSubtotal = 0;
+      for (const it of group) {
+        const rowTotal = it.totalPrice || it.initialStock * it.unitPrice;
+        fieldSubtotal += rowTotal;
+        stockBody.push([
+          it.fieldName,
+          it.itemNumber,
+          it.itemName,
+          `${it.initialStock} ${it.unit || 'ea'}`,
+          formatRupiah(it.unitPrice),
+          formatRupiah(rowTotal),
+        ]);
+      }
+      grandTotalStock += fieldSubtotal;
+      stockBody.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', formatRupiah(fieldSubtotal)]);
     }
-    grandTotalStock += fieldSubtotal;
-    stockBody.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', formatRupiah(fieldSubtotal)]);
-  }
-  if (stockBody.length > 0) {
-    stockBody.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (STOCK)`, '', '', formatRupiah(grandTotalStock)]);
-  }
-
-  autoTable(doc, {
-    startY: currentY + 6,
-    margin: { left: margin, right: margin },
-    head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga']],
-    body:
-      stockBody.length === 0
-        ? [['-', '-', 'Belum ada data stock', '0', 'Rp 0', 'Rp 0']]
-        : stockBody,
-    headStyles: { fillColor: [21, 84, 181], textColor: 255, fontSize: 8 },
-    bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
-    alternateRowStyles: { fillColor: [241, 246, 253] },
-    styles: { cellPadding: 4, overflow: 'linebreak' },
-  });
-
-  currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
-
-  // Section 2: Barang Masuk (IN)
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.text('2. RIWAYAT BARANG MASUK (IN)', margin, currentY);
-
-  const inBody: (string | number)[][] = [];
-  let grandTotalIn = 0;
-  for (const [fieldName, group] of groupByFieldName(inTxs)) {
-    let fieldSubtotal = 0;
-    for (const tx of group) {
-      const unit = unitByItemId.get(tx.itemId) || 'ea';
-      const rowTotal = tx.totalPrice || tx.quantity * tx.unitPrice;
-      fieldSubtotal += rowTotal;
-      inBody.push([
-        tx.fieldName,
-        tx.itemNumber,
-        tx.itemName,
-        `+${tx.quantity} ${unit}`,
-        formatRupiah(tx.unitPrice),
-        formatRupiah(rowTotal),
-        tx.destination || '-',
-        `${tx.txDate} (${tx.picName})`,
-      ]);
+    if (stockBody.length > 0) {
+      stockBody.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (STOCK)`, '', '', formatRupiah(grandTotalStock)]);
     }
-    grandTotalIn += fieldSubtotal;
-    inBody.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', formatRupiah(fieldSubtotal), '', '']);
+
+    autoTable(doc, {
+      startY: currentY + 6,
+      margin: { left: margin, right: margin },
+      head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga']],
+      body:
+        stockBody.length === 0
+          ? [['-', '-', 'Belum ada data stock', '0', 'Rp 0', 'Rp 0']]
+          : stockBody,
+      headStyles: { fillColor: [21, 84, 181], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
+      alternateRowStyles: { fillColor: [241, 246, 253] },
+      styles: { cellPadding: 4, overflow: 'linebreak' },
+    });
+
+    currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
   }
-  if (inBody.length > 0) {
-    inBody.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (IN)`, '', '', formatRupiah(grandTotalIn), '', '']);
-  }
 
-  autoTable(doc, {
-    startY: currentY + 6,
-    margin: { left: margin, right: margin },
-    head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga', 'Keterangan', 'Tanggal & PIC']],
-    body:
-      inBody.length === 0
-        ? [['-', '-', 'Belum ada transaksi barang masuk', '0', '-', '-', '-', '-']]
-        : inBody,
-    headStyles: { fillColor: [5, 150, 105], textColor: 255, fontSize: 8 },
-    bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
-    alternateRowStyles: { fillColor: [236, 253, 245] },
-    styles: { cellPadding: 4, overflow: 'linebreak' },
-  });
+  // Section 2: Barang Masuk (IN) — WITHOUT Satuan, Harga Satuan, Total Harga
+  if (shouldInclude('IN')) {
+    doc.setTextColor(22, 39, 66);
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text('RIWAYAT BARANG MASUK (IN)', margin, currentY);
 
-  currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
-
-  // Section 3: Barang Keluar (OUT)
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.text('3. RIWAYAT BARANG KELUAR / PEMAKAIAN (OUT)', margin, currentY);
-
-  const outBody: (string | number)[][] = [];
-  let grandTotalOut = 0;
-  for (const [fieldName, group] of groupByFieldName(outTxs)) {
-    let fieldSubtotal = 0;
-    for (const tx of group) {
-      const unit = unitByItemId.get(tx.itemId) || 'ea';
-      const rowTotal = tx.totalPrice || tx.quantity * tx.unitPrice;
-      fieldSubtotal += rowTotal;
-      outBody.push([
-        tx.fieldName,
-        tx.itemNumber,
-        tx.itemName,
-        `-${tx.quantity} ${unit}`,
-        formatRupiah(tx.unitPrice),
-        formatRupiah(rowTotal),
-        tx.destination || '-',
-        `${tx.txDate} (${tx.picName})`,
-      ]);
+    const inBody: (string | number)[][] = [];
+    for (const [fieldName, group] of groupByFieldName(inTxs)) {
+      let totalQty = 0;
+      for (const tx of group) {
+        totalQty += tx.quantity;
+        inBody.push([
+          tx.fieldName,
+          tx.itemNumber,
+          tx.itemName,
+          `+${tx.quantity}`,
+          tx.destination || '-',
+          formatDisplayDate(tx.txDate),
+          tx.picName,
+          tx.notes || '-',
+        ]);
+      }
+      inBody.push([fieldName, '', `TOTAL QTY ${fieldName.toUpperCase()}`, `+${totalQty}`, '', '', '', '']);
     }
-    grandTotalOut += fieldSubtotal;
-    outBody.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', formatRupiah(fieldSubtotal), '', '']);
-  }
-  if (outBody.length > 0) {
-    outBody.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (OUT)`, '', '', formatRupiah(grandTotalOut), '', '']);
+
+    autoTable(doc, {
+      startY: currentY + 6,
+      margin: { left: margin, right: margin },
+      head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Sumber Masuk', 'Tanggal', 'PIC', 'Catatan']],
+      body:
+        inBody.length === 0
+          ? [['-', '-', 'Belum ada transaksi barang masuk', '0', '-', '-', '-', '-']]
+          : inBody,
+      headStyles: { fillColor: [5, 150, 105], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
+      alternateRowStyles: { fillColor: [236, 253, 245] },
+      styles: { cellPadding: 4, overflow: 'linebreak' },
+    });
+
+    currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
   }
 
-  autoTable(doc, {
-    startY: currentY + 6,
-    margin: { left: margin, right: margin },
-    head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Harga Satuan', 'Total Harga', 'Tujuan Pemakaian', 'Tanggal & PIC']],
-    body:
-      outBody.length === 0
-        ? [['-', '-', 'Belum ada transaksi barang keluar', '0', '-', '-', '-', '-']]
-        : outBody,
-    headStyles: { fillColor: [217, 119, 6], textColor: 255, fontSize: 8 },
-    bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
-    alternateRowStyles: { fillColor: [255, 251, 235] },
-    styles: { cellPadding: 4, overflow: 'linebreak' },
-  });
+  // Section 3: Barang Keluar (OUT) — WITHOUT Satuan, Harga Satuan, Total Harga
+  if (shouldInclude('OUT')) {
+    doc.setTextColor(22, 39, 66);
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text('RIWAYAT BARANG KELUAR / PEMAKAIAN (OUT)', margin, currentY);
 
-  currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
+    const outBody: (string | number)[][] = [];
+    for (const [fieldName, group] of groupByFieldName(outTxs)) {
+      let totalQty = 0;
+      for (const tx of group) {
+        totalQty += tx.quantity;
+        outBody.push([
+          tx.fieldName,
+          tx.itemNumber,
+          tx.itemName,
+          `-${tx.quantity}`,
+          tx.destination || '-',
+          formatDisplayDate(tx.txDate),
+          tx.picName,
+          tx.notes || '-',
+        ]);
+      }
+      outBody.push([fieldName, '', `TOTAL QTY ${fieldName.toUpperCase()}`, `-${totalQty}`, '', '', '', '']);
+    }
+
+    autoTable(doc, {
+      startY: currentY + 6,
+      margin: { left: margin, right: margin },
+      head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah', 'Tujuan Pemakaian (MP)', 'Tanggal', 'PIC', 'Catatan']],
+      body:
+        outBody.length === 0
+          ? [['-', '-', 'Belum ada transaksi barang keluar', '0', '-', '-', '-', '-']]
+          : outBody,
+      headStyles: { fillColor: [217, 119, 6], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
+      alternateRowStyles: { fillColor: [255, 251, 235] },
+      styles: { cellPadding: 4, overflow: 'linebreak' },
+    });
+
+    currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
+  }
 
   // Section 4: Sisa Stock Summary (Stock + In - Out)
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.text('4. REKAP SISA STOCK AKHIR (STOCK + IN - OUT = SISA STOCK)', margin, currentY);
+  if (shouldInclude('SISA_STOCK')) {
+    doc.setTextColor(22, 39, 66);
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text('REKAP SISA STOCK AKHIR (STOCK + IN - OUT = SISA STOCK)', margin, currentY);
 
-  const sisaBody: (string | number)[][] = [];
-  let grandTotalSisa = 0;
-  for (const [fieldName, group] of groupByFieldName(summaries)) {
-    let fieldSubtotal = 0;
-    for (const s of group) {
-      const unit = s.item.unit || 'ea';
-      fieldSubtotal += s.sisaTotalValue;
-      sisaBody.push([
-        s.fieldName,
-        s.itemNumber,
-        s.itemName,
-        `${s.sisaStock} ${unit}`,
-        formatRupiah(s.unitPrice),
-        formatRupiah(s.sisaTotalValue),
-        String(s.stockAwal),
-        `+${s.totalIn}`,
-        `-${s.totalOut}`,
-      ]);
+    const sisaBody: (string | number)[][] = [];
+    let grandTotalSisa = 0;
+    for (const [fieldName, group] of groupByFieldName(summaries)) {
+      let fieldSubtotal = 0;
+      for (const s of group) {
+        const unit = s.item.unit || 'ea';
+        fieldSubtotal += s.sisaTotalValue;
+        sisaBody.push([
+          s.fieldName,
+          s.itemNumber,
+          s.itemName,
+          `${s.sisaStock} ${unit}`,
+          formatRupiah(s.unitPrice),
+          formatRupiah(s.sisaTotalValue),
+          String(s.stockAwal),
+          `+${s.totalIn}`,
+          `-${s.totalOut}`,
+        ]);
+      }
+      grandTotalSisa += fieldSubtotal;
+      sisaBody.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', formatRupiah(fieldSubtotal), '', '', '']);
     }
-    grandTotalSisa += fieldSubtotal;
-    sisaBody.push([fieldName, '', `TOTAL FIELD ${fieldName.toUpperCase()}`, '', '', formatRupiah(fieldSubtotal), '', '', '']);
-  }
-  if (sisaBody.length > 0) {
-    sisaBody.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (SISA STOCK)`, '', '', formatRupiah(grandTotalSisa), '', '', '']);
+    if (sisaBody.length > 0) {
+      sisaBody.push([grandScopeCol, '', `TOTAL HARGA ${grandSuffix} (SISA STOCK)`, '', '', formatRupiah(grandTotalSisa), '', '', '']);
+    }
+
+    autoTable(doc, {
+      startY: currentY + 6,
+      margin: { left: margin, right: margin },
+      head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah (Sisa)', 'Harga Satuan', 'Total Harga', 'Stock', 'In (+)', 'Out (-)']],
+      body:
+        sisaBody.length === 0
+          ? [['-', '-', 'Belum ada data inventory', '0', 'Rp 0', 'Rp 0', '0', '0', '0']]
+          : sisaBody,
+      headStyles: { fillColor: [15, 44, 89], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
+      alternateRowStyles: { fillColor: [241, 246, 253] },
+      styles: { cellPadding: 4, overflow: 'linebreak' },
+    });
+
+    currentY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY) + 18;
   }
 
-  autoTable(doc, {
-    startY: currentY + 6,
-    margin: { left: margin, right: margin },
-    head: [['Field', 'Nomor Barang', 'Nama Barang', 'Jumlah (Sisa)', 'Harga Satuan', 'Total Harga', 'Stock', 'In (+)', 'Out (-)']],
-    body:
-      sisaBody.length === 0
-        ? [['-', '-', 'Belum ada data inventory', '0', 'Rp 0', 'Rp 0', '0', '0', '0']]
-        : sisaBody,
-    headStyles: { fillColor: [15, 44, 89], textColor: 255, fontSize: 8 },
-    bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
-    alternateRowStyles: { fillColor: [241, 246, 253] },
-    styles: { cellPadding: 4, overflow: 'linebreak' },
-  });
+  // Section 5: Katalog Master
+  if (shouldInclude('CATALOG')) {
+    doc.setTextColor(22, 39, 66);
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.text('KATALOG MASTER BARANG INVENTORY', margin, currentY);
+
+    autoTable(doc, {
+      startY: currentY + 6,
+      margin: { left: margin, right: margin },
+      head: [['Nomor Barang', 'Nama Barang', 'Satuan', 'Harga Satuan', 'Kode QR']],
+      body:
+        sortedCat.length === 0
+          ? [['-', 'Belum ada data katalog master', '-', 'Rp 0', '-']]
+          : sortedCat.map((c) => [
+              c.itemNumber,
+              c.itemName,
+              c.unit || 'ea',
+              formatRupiah(c.unitPrice),
+              c.qrCode || c.itemNumber,
+            ]),
+      headStyles: { fillColor: [21, 84, 181], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 7.5, textColor: [22, 39, 66] },
+      alternateRowStyles: { fillColor: [241, 246, 253] },
+      styles: { cellPadding: 4, overflow: 'linebreak' },
+    });
+  }
 
   doc.save(fileName);
   return fileName;
@@ -799,12 +890,31 @@ export function exportInventoryToPdf(params: {
 export function exportInventoryDatabaseTemplate(params: {
   fields: InventoryField[];
   items: InventoryItem[];
+  fieldFilters?: string[];
+  restrictedPlacement?: string | null;
   now?: Date;
 }): string {
   const now = params.now || new Date();
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
-  const fileName = `Database Inventory Stock ${safeStamp}.xlsx`;
-  const sortedItems = sortInventoryItems(params.items);
+  const explicitFilters = params.restrictedPlacement?.trim()
+    ? [params.restrictedPlacement.trim()]
+    : (params.fieldFilters || []).map((f) => f.trim()).filter(Boolean);
+  const filterSet = new Set(explicitFilters.map((f) => f.toLowerCase()));
+  const filteredFields =
+    filterSet.size > 0
+      ? params.fields.filter((f) => filterSet.has(f.name.trim().toLowerCase()))
+      : params.fields;
+  const filteredItems =
+    filterSet.size > 0
+      ? params.items.filter((it) => filterSet.has(it.fieldName.trim().toLowerCase()))
+      : params.items;
+
+  const safeScope =
+    explicitFilters.length > 0
+      ? ` - ${explicitFilters.join(', ').replace(/[\\/:*?"<>|]/g, '-').slice(0, 50)}`
+      : '';
+  const fileName = `Database Inventory Stock${safeScope} ${safeStamp}.xlsx`;
+  const sortedItems = sortInventoryItems(filteredItems);
 
   const wb = XLSX.utils.book_new();
   const rows: (string | number)[][] = [
@@ -825,10 +935,12 @@ export function exportInventoryDatabaseTemplate(params: {
       ]);
     }
   } else {
-    const f1 = params.fields[0]?.name || 'Medco Fariz';
-    const f2 = params.fields[1]?.name || 'Medco Soka';
+    const f1 = explicitFilters[0] || filteredFields[0]?.name || 'Medco Fariz';
+    const f2 = explicitFilters[1] || filteredFields[1]?.name || 'Medco Soka';
     rows.push([f1, 'SNR-001', 'Pressure Transmitter PT-101', 16, 450000, 7200000, 'ea', 'SNR-001']);
-    rows.push([f2, 'SNR-001', 'Pressure Transmitter PT-101', 0, 450000, 0, 'ea', 'SNR-001']);
+    if (explicitFilters.length !== 1) {
+      rows.push([f2, 'SNR-001', 'Pressure Transmitter PT-101', 0, 450000, 0, 'ea', 'SNR-001']);
+    }
   }
 
   const wsDb = XLSX.utils.aoa_to_sheet(rows);
@@ -985,10 +1097,10 @@ function formatExcelDateValue(raw: unknown): string {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 25000 && raw < 100000) {
     const parsed = XLSX.SSF.parse_date_code(raw);
     if (parsed && parsed.y && parsed.m && parsed.d) {
-      return formatIndonesianDate(new Date(parsed.y, parsed.m - 1, parsed.d));
+      return formatDisplayDate(new Date(parsed.y, parsed.m - 1, parsed.d));
     }
   }
-  return String(raw ?? '').trim();
+  return formatDisplayDate(String(raw ?? '').trim());
 }
 
 export function exportInventoryTransactionsDatabase(params: {
@@ -998,29 +1110,61 @@ export function exportInventoryTransactionsDatabase(params: {
   transactions: InventoryTransaction[];
   restrictedPlacement?: string | null;
   fieldFilter?: string;
+  fieldFilters?: string[];
+  destinationFilters?: string[];
+  picFilters?: string[];
   now?: Date;
 }): string {
   const now = params.now || new Date();
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
   const isOut = params.txType === 'OUT';
-  const fileName = isOut
-    ? `Database Inventory Barang Keluar (Out) ${safeStamp}.xlsx`
-    : `Database Inventory Barang Masuk (In) ${safeStamp}.xlsx`;
 
-  const scopedFieldFilter =
-    params.restrictedPlacement?.trim() ||
-    (params.fieldFilter && params.fieldFilter !== 'ALL' ? params.fieldFilter.trim() : '');
+  const explicitFieldFilters = params.restrictedPlacement?.trim()
+    ? [params.restrictedPlacement.trim()]
+    : params.fieldFilters && params.fieldFilters.length > 0
+      ? params.fieldFilters.map((f) => f.trim()).filter(Boolean)
+      : params.fieldFilter && params.fieldFilter !== 'ALL'
+        ? [params.fieldFilter.trim()]
+        : [];
+  const fieldFilterSet = new Set(explicitFieldFilters.map((f) => f.toLowerCase()));
+  const destFilterSet = new Set(
+    (params.destinationFilters || []).map((d) => d.trim().toLowerCase()).filter(Boolean)
+  );
+  const picFilterSet = new Set(
+    (params.picFilters || []).map((p) => p.trim().toLowerCase()).filter(Boolean)
+  );
+
+  const scopeParts: string[] = [];
+  if (explicitFieldFilters.length > 0) scopeParts.push(explicitFieldFilters.join(', '));
+  if (destFilterSet.size > 0) scopeParts.push((params.destinationFilters || []).join(', '));
+  if (picFilterSet.size > 0) scopeParts.push((params.picFilters || []).join(', '));
+  const safeScope =
+    scopeParts.length > 0
+      ? ` - ${scopeParts.join(' | ').replace(/[\\/:*?"<>|]/g, '-').slice(0, 50)}`
+      : '';
+
+  const fileName = isOut
+    ? `Database Inventory Barang Keluar (Out)${safeScope} ${safeStamp}.xlsx`
+    : `Database Inventory Barang Masuk (In)${safeScope} ${safeStamp}.xlsx`;
+
+  const scopedFieldFilter = explicitFieldFilters[0] || '';
 
   const filteredTxs = sortInventoryTransactions(params.transactions).filter((tx) => {
     if (tx.txType !== params.txType) return false;
-    if (scopedFieldFilter && tx.fieldName.trim().toLowerCase() !== scopedFieldFilter.toLowerCase()) {
+    if (fieldFilterSet.size > 0 && !fieldFilterSet.has(tx.fieldName.trim().toLowerCase())) {
+      return false;
+    }
+    if (
+      destFilterSet.size > 0 &&
+      !destFilterSet.has((tx.destination || '').trim().toLowerCase())
+    ) {
+      return false;
+    }
+    if (picFilterSet.size > 0 && !picFilterSet.has((tx.picName || '').trim().toLowerCase())) {
       return false;
     }
     return true;
   });
-
-  const unitByItemId = new Map<string, string>();
-  params.items.forEach((it) => unitByItemId.set(it.id, it.unit || 'ea'));
 
   const wb = XLSX.utils.book_new();
   const headerDest = isOut ? 'Tujuan Pemakaian (MP)' : 'Sumber Barang Masuk';
@@ -1030,9 +1174,6 @@ export function exportInventoryTransactionsDatabase(params: {
       'Nomor Barang',
       'Nama Barang',
       'Jumlah',
-      'Satuan',
-      'Harga Satuan',
-      'Total Harga',
       headerDest,
       'Tanggal',
       'PIC',
@@ -1043,18 +1184,13 @@ export function exportInventoryTransactionsDatabase(params: {
 
   if (filteredTxs.length > 0) {
     for (const tx of filteredTxs) {
-      const unit = unitByItemId.get(tx.itemId) || 'ea';
-      const total = tx.totalPrice || tx.quantity * tx.unitPrice;
       rows.push([
         tx.fieldName,
         tx.itemNumber,
         tx.itemName,
         tx.quantity,
-        unit,
-        tx.unitPrice,
-        total,
         tx.destination || (isOut ? '' : 'Warehouse Pusat'),
-        tx.txDate,
+        formatDisplayDate(tx.txDate),
         tx.picName,
         tx.dailyReportCode || '',
         tx.notes || '',
@@ -1067,17 +1203,12 @@ export function exportInventoryTransactionsDatabase(params: {
       params.items[0];
     const sampleNum = matchingItem?.itemNumber || 'SNR-001';
     const sampleName = matchingItem?.itemName || 'Integral coil';
-    const samplePrice = matchingItem?.unitPrice || 450000;
-    const sampleUnit = matchingItem?.unit || 'ea';
-    const sampleDate = formatIndonesianDate(now);
+    const sampleDate = formatDisplayDate(now);
     rows.push([
       sampleField,
       sampleNum,
       sampleName,
       1,
-      sampleUnit,
-      samplePrice,
-      samplePrice,
       isOut ? 'MP 7117' : 'Warehouse Pusat',
       sampleDate,
       'Tim E&I',
@@ -1093,9 +1224,6 @@ export function exportInventoryTransactionsDatabase(params: {
     { wch: 18 },
     { wch: 32 },
     { wch: 10 },
-    { wch: 10 },
-    { wch: 16 },
-    { wch: 18 },
     { wch: 24 },
     { wch: 15 },
     { wch: 18 },
@@ -1108,12 +1236,9 @@ export function exportInventoryTransactionsDatabase(params: {
     [`PANDUAN PENGISIAN & IMPORT DATABASE INVENTORY ${isOut ? 'BARANG KELUAR (OUT)' : 'BARANG MASUK (IN)'}`],
     ['Kolom', 'Wajib', 'Keterangan'],
     ['Field', 'Ya', 'Nama Field / Penempatan Kerja (contoh: Medco Fariz, Medco Soka).'],
-    ['Nomor Barang', 'Ya', 'Kode / Nomor barang. Jika belum ada di Stock, barang otomatis ditambahkan dengan Stock Awal = 0.'],
+    ['Nomor Barang', 'Ya', 'Kode / Nomor barang.'],
     ['Nama Barang', 'Ya', 'Nama lengkap barang / spare part.'],
     ['Jumlah', 'Ya', 'Angka jumlah transaksi (wajib > 0).'],
-    ['Satuan', 'Opsional', 'Satuan barang (default: ea atau mengikuti data Stock).'],
-    ['Harga Satuan', 'Opsional', 'Angka harga per unit. Jika 0/kosong otomatis mengikuti Harga Satuan di Stock.'],
-    ['Total Harga', 'Opsional', 'Dihitung otomatis (Jumlah x Harga Satuan) saat di-import.'],
     [
       headerDest,
       'Opsional',
@@ -1121,13 +1246,14 @@ export function exportInventoryTransactionsDatabase(params: {
         ? 'Tujuan pemakaian barang / unit (contoh: MP 7117, MP 7111).'
         : 'Sumber barang masuk (contoh: Warehouse Pusat, Supplier / Vendor).',
     ],
-    ['Tanggal', 'Opsional', 'Tanggal transaksi (contoh: 26 Nov 2026). Jika kosong diisi tanggal hari ini.'],
+    ['Tanggal', 'Opsional', 'Tanggal transaksi (contoh: 8 Nov 2026). Jika kosong diisi tanggal hari ini.'],
     ['PIC', 'Opsional', 'Nama petugas / teknisi penanggung jawab.'],
-    ['Ref Laporan', 'Opsional', 'Kode referensi Daily Report jika ada (contoh: DR-001).'],
+    ['Ref Laporan', 'Opsional', 'Kode referensi laporan jika ada.'],
     ['Catatan', 'Opsional', 'Catatan tambahan transaksi.'],
+    ['PERHATIAN', 'Info', 'Kolom Satuan, Harga Satuan, dan Total Harga sengaja tidak disertakan agar file spreadsheet tidak blank/rusak.'],
   ];
   const wsGuide = XLSX.utils.aoa_to_sheet(guideRows);
-  wsGuide['!cols'] = [{ wch: 24 }, { wch: 10 }, { wch: 76 }];
+  wsGuide['!cols'] = [{ wch: 24 }, { wch: 10 }, { wch: 78 }];
   XLSX.utils.book_append_sheet(wb, wsGuide, 'Panduan Import');
 
   XLSX.writeFile(wb, fileName);
@@ -1292,11 +1418,15 @@ export async function parseInventoryTransactionsExcel(
 
 export function exportUnitStatusesToExcel(params: {
   unitStatuses: UnitStatusRecord[];
+  filterLabel?: string;
   now?: Date;
 }): string {
   const now = params.now || new Date();
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
-  const title = `STATUS UNIT — SCM & EII (${formatReportTimestamp(now)})`;
+  const cleanFilter = (params.filterLabel || '').trim();
+  const title = cleanFilter
+    ? `STATUS UNIT — SCM & EII (${cleanFilter}) (${formatReportTimestamp(now)})`
+    : `STATUS UNIT — SCM & EII (${formatReportTimestamp(now)})`;
   const fileName = `Status Unit ${safeStamp}.xlsx`;
   const sorted = sortUnitStatuses(params.unitStatuses);
 
@@ -1332,10 +1462,12 @@ export function exportUnitStatusesToExcel(params: {
 
 export function exportUnitStatusesToPdf(params: {
   unitStatuses: UnitStatusRecord[];
+  filterLabel?: string;
   now?: Date;
 }): string {
   const now = params.now || new Date();
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
+  const cleanFilter = (params.filterLabel || '').trim();
   const fileName = `Status Unit ${safeStamp}.pdf`;
   const sorted = sortUnitStatuses(params.unitStatuses);
 
@@ -1348,21 +1480,25 @@ export function exportUnitStatusesToPdf(params: {
   const margin = 28;
 
   doc.setFillColor(21, 84, 181);
-  doc.roundedRect(margin, 20, pageWidth - margin * 2, 50, 8, 8, 'F');
+  doc.roundedRect(margin, 20, pageWidth - margin * 2, cleanFilter ? 60 : 50, 8, 8, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(13);
   doc.setFont('helvetica', 'bold');
-  doc.text('LAPORAN STATUS UNIT — SCM & EII TEAM', margin + 14, 41);
+  doc.text('LAPORAN STATUS UNIT — SCM & EII TEAM', margin + 14, 40);
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.text(
     `Tanggal Cetak: ${formatReportTimestamp(now)}  •  Total Unit: ${sorted.length}  |  Running: ${runningCount}  |  Shutdown: ${shutdownCount}  |  Standby: ${standbyCount}`,
     margin + 14,
-    58
+    56
   );
+  if (cleanFilter) {
+    doc.setFontSize(7.5);
+    doc.text(`Filter: ${cleanFilter.slice(0, 140)}`, margin + 14, 71);
+  }
 
   autoTable(doc, {
-    startY: 86,
+    startY: cleanFilter ? 94 : 86,
     margin: { left: margin, right: margin },
     head: [['No. Urut', 'Nomor Unit', 'Lokasi', 'Wilayah', 'Status', 'User', 'Keterangan']],
     body:
@@ -1389,11 +1525,16 @@ export function exportUnitStatusesToPdf(params: {
 
 export function exportUnitStatusesDatabaseTemplate(params: {
   unitStatuses: UnitStatusRecord[];
+  filterLabel?: string;
   now?: Date;
 }): string {
   const now = params.now || new Date();
   const safeStamp = formatReportTimestamp(now).replace(/:/g, '.');
-  const fileName = `Database Status Unit ${safeStamp}.xlsx`;
+  const cleanFilter = (params.filterLabel || '').trim();
+  const safeSuffix = cleanFilter
+    ? ` - ${cleanFilter.replace(/[\\/:*?"<>|]/g, '-').slice(0, 50)}`
+    : '';
+  const fileName = `Database Status Unit${safeSuffix} ${safeStamp}.xlsx`;
   const sorted = sortUnitStatuses(params.unitStatuses);
 
   const wb = XLSX.utils.book_new();

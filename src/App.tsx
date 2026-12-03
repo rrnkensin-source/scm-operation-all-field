@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlarmClockCheck,
   AlertCircle,
@@ -13,7 +13,10 @@ import { BriefingModal } from './components/BriefingModal';
 import { PhotoLightboxModal } from './components/CloudPhoto';
 import { DailyWorkReportModal } from './components/DailyWorkReportModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { PersonnelNotesModal } from './components/PersonnelNotesModal';
+import { ReportExportFilterModal } from './components/ReportExportFilterModal';
 import { ScmJobModal } from './components/ScmJobModal';
+import { SinercoAiAssistant } from './components/SinercoAiAssistant';
 import { SpreadsheetSettingsModal } from './components/SpreadsheetSettingsModal';
 import { TeamMemberModal } from './components/TeamMemberModal';
 import { UnitStatusFormModal, UnitStatusImportModal } from './components/UnitStatusModals';
@@ -22,14 +25,15 @@ import { WorkOrderModal } from './components/WorkOrderModal';
 import { WorkStatusModal } from './components/WorkStatusModal';
 import { useEiWorkspace } from './hooks/useEiWorkspace';
 import { AppLayout, type MainTab } from './layouts/AppLayout';
+import type { AiWorkspaceRuntimeContext } from './services/aiAssistantService';
 import {
-  canEditActivityData,
-  canEditInventoryStockAndTx,
-  canImportOrExportDatabase,
+  canEditTeamAuthorizations,
   canManageAllData,
   canManageInventoryCatalog,
+  canManageInventoryDestinations,
   canManageWorkPlacements,
   DailyReportCategory,
+  defaultPermissionsForRole,
   EiSeedDefaults,
   EiSortHelpers,
   formatWorkPlacementList,
@@ -44,6 +48,7 @@ import {
   parseWorkPlacementList,
   parseWorkPositionStatus,
   placementsIntersect,
+  resolveUserPermissions,
   sanitizePersonNameOnly,
   ScmJobCategory,
   sortInventoryFields,
@@ -52,6 +57,7 @@ import {
   WorkPositionStatus,
   type BriefingNotice,
   type DailyWorkReport,
+  type InventoryCatalogItem,
   type InventoryField,
   type InventoryItem,
   type InventoryTransaction,
@@ -69,7 +75,11 @@ import { ProfileSetupPage } from './pages/ProfileSetupPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { TeamPage } from './pages/TeamPage';
 import { UnitStatusPage } from './pages/UnitStatusPage';
-import { signOutAccount } from './services/authService';
+import {
+  refreshSheetsSessionOnGestureIfNeeded,
+  signOutAccount,
+  updateActiveUserMetadata,
+} from './services/authService';
 import { addBriefing, deleteBriefing, updateBriefing } from './services/briefingService';
 import {
   addDailyWorkReport,
@@ -84,11 +94,13 @@ import {
   addInventoryField,
   addInventoryItem,
   addInventoryTransaction,
+  addInventoryTransactionsBatch,
   deleteCatalogItem,
   deleteInventoryDestination,
   deleteInventoryField,
   deleteInventoryItem,
   deleteInventoryTransaction,
+  ensureInventoryDefaultsSeeded,
   importInventoryDatabaseBatch,
   importInventoryTransactionsBatch,
   updateCatalogItem,
@@ -98,21 +110,36 @@ import {
   updateInventoryTransaction,
 } from './services/inventoryService';
 import {
+  addPersonnelNote,
+  deletePersonnelNote,
+  togglePersonnelNoteStatus,
+} from './services/personnelNoteService';
+import {
+  fetchTeamPresence,
+  prewarmPresenceEmailHashes,
+  sendPresenceOfflineAsync,
+  startPresenceSync,
+  subscribeTeamPresence,
+  type OnlinePresenceUser,
+} from './services/presenceService';
+import {
+  addRegion,
+  deleteRegion,
+} from './services/regionService';
+import {
   addScmJob,
   cycleScmJobStatus,
   deleteScmJob,
   updateScmJob,
   updateScmJobPhotos,
 } from './services/scmJobService';
-import {
-  createAndSwitchToNewSpreadsheet,
-  switchSpreadsheet,
-  syncFromSpreadsheet,
-} from './services/sheetsStore';
+import { flushPendingWrites, syncFromSpreadsheet } from './services/sheetsStore';
 import {
   addTeamMember,
+  registerOrSyncProfileAndTeamMember,
   syncTeamMembersPlacementRename,
   updateTeamMember,
+  upsertRegisteredTeamMember,
 } from './services/teamMemberService';
 import {
   addUnitStatus,
@@ -120,7 +147,7 @@ import {
   importUnitStatusesBatch,
   updateUnitStatus,
 } from './services/unitStatusService';
-import { completeWorkerProfile } from './services/userProfileService';
+import { ensureWorkspaceSeeded, syncProfileFromTeamMember } from './services/userProfileService';
 import {
   addWorkOrder,
   cycleWorkOrderStatus,
@@ -149,6 +176,7 @@ import {
   exportUnitStatusesDatabaseTemplate,
   exportUnitStatusesToExcel,
   exportUnitStatusesToPdf,
+  type InventoryExportScopeTab,
 } from './utils/reportExporter';
 import {
   formatSenderLabel,
@@ -181,6 +209,8 @@ type ActiveModal =
   | { type: 'TEAM_MEMBER'; member?: TeamMember | null }
   | { type: 'UNIT_STATUS'; unit?: UnitStatusRecord | null }
   | { type: 'UNIT_STATUS_IMPORT' }
+  | { type: 'REPORT_EXPORT_FILTER'; format: 'EXCEL' | 'PDF' }
+  | { type: 'PERSONNEL_NOTES' }
   | { type: 'WA_REMINDER' }
   | { type: 'SPREADSHEET_SETTINGS' }
   | { type: 'SIGN_OUT_CONFIRM' }
@@ -200,10 +230,13 @@ function PortalContent() {
     authReady,
     user,
     needsAuth,
+    hasSheetsToken,
     syncStatus,
     profile,
-    profileLoaded,
+    regions,
+    regionOptions,
     teamMembers,
+    teamMembersLoaded,
     workPlacements,
     workOrders,
     workStatusLogs,
@@ -216,6 +249,7 @@ function PortalContent() {
     inventoryTransactions,
     inventoryDestinations,
     unitStatuses,
+    personnelNotes,
     isLoadingData,
     errorMessage,
   } = workspace;
@@ -224,6 +258,7 @@ function PortalContent() {
 
   const [activeTab, setActiveTab] = useState<MainTab>('BERANDA');
   const [activitySubTab, setActivitySubTab] = useState<ActivitySubTab>('EII_WORK');
+  const [inventoryInitialAction, setInventoryInitialAction] = useState<'IN' | 'OUT' | null>(null);
   const [selectedWoFilter, setSelectedWoFilter] = useState<WorkOrderCategory | null>(null);
   const [selectedDailyCategoryFilter, setSelectedDailyCategoryFilter] =
     useState<DailyReportCategory | null>(null);
@@ -237,6 +272,18 @@ function PortalContent() {
   const [lightbox, setLightbox] = useState<{ url: string; caption: string } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [toast, setToast] = useState<{ message: string; isReminder?: boolean } | null>(null);
+  const [onlineUsers, setOnlineUsers] = useState<OnlinePresenceUser[]>([]);
+
+  useEffect(() => {
+    return subscribeTeamPresence((users) => {
+      setOnlineUsers(users);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (teamMembers.length === 0) return;
+    void prewarmPresenceEmailHashes(teamMembers.map((m) => m.email || ''));
+  }, [teamMembers]);
 
   const showToast = useCallback((message: string, isReminder = false) => {
     setToast({ message, isReminder });
@@ -253,21 +300,60 @@ function PortalContent() {
       profile?.activeMemberName ||
       profile?.displayName ||
       user?.displayName ||
-      user?.email?.split('@')[0] ||
       EiSeedDefaults.SUPERVISOR_NAME;
     return sanitizePersonNameOnly(raw) || raw;
   }, [profile, user]);
 
+  useEffect(() => {
+    if (!user) return;
+    return startPresenceSync({
+      userId: user.uid,
+      email: (user.email || '').trim().toLowerCase(),
+      name: displayName,
+    });
+  }, [user?.uid, user?.email, displayName]);
+
+  useEffect(() => {
+    if (user && activeTab === 'TIM') {
+      void fetchTeamPresence();
+    }
+  }, [user, activeTab]);
+
   const matchedUserMember = useMemo(() => {
+    const emailKey = (user?.email || '').trim().toLowerCase();
+    if (emailKey) {
+      const byEmail = teamMembers.find(
+        (m) => (m.email || '').trim().toLowerCase() === emailKey
+      );
+      if (byEmail) return byEmail;
+    }
     const targetKey = sanitizePersonNameOnly(displayName).toLowerCase();
+    if (user?.uid) {
+      const uidMatches = teamMembers.filter((m) => (m.userId || '').trim() === user.uid);
+      if (targetKey) {
+        const exactUidName = uidMatches.find(
+          (m) => sanitizePersonNameOnly(m.name).toLowerCase() === targetKey
+        );
+        if (exactUidName) return exactUidName;
+      }
+      if (uidMatches.length === 1) {
+        const candidate = uidMatches[0];
+        const candEmail = (candidate.email || '').trim().toLowerCase();
+        if (!emailKey || !candEmail || candEmail === emailKey) {
+          return candidate;
+        }
+      }
+    }
     if (!targetKey) return undefined;
     return teamMembers.find(
       (m) => sanitizePersonNameOnly(m.name).toLowerCase() === targetKey
     );
-  }, [displayName, teamMembers]);
+  }, [user?.uid, user?.email, displayName, teamMembers]);
 
-  const jobTitle = profile?.jobTitle || EiSeedDefaults.DEFAULT_JOB_TITLE;
-  const region = profile?.region || EiSeedDefaults.DEFAULT_REGION;
+  const jobTitle =
+    matchedUserMember?.role?.trim() || profile?.jobTitle || EiSeedDefaults.DEFAULT_JOB_TITLE;
+  const region =
+    matchedUserMember?.region?.trim() || profile?.region || EiSeedDefaults.DEFAULT_REGION;
   const profileWorkPlacement =
     formatWorkPlacementList(parseWorkPlacementList(profile?.workPlacement)) ||
     normalizeWorkPlacement(profile?.workPlacement);
@@ -291,17 +377,145 @@ function PortalContent() {
     ? userPlacementList
     : null;
 
+  const userPermissions = useMemo(
+    () => resolveUserPermissions(matchedUserMember, jobTitle),
+    [matchedUserMember, jobTitle]
+  );
+  const canAddAny = userPermissions.canAdd;
+  const canEditAny = userPermissions.canEdit;
+  const canDeleteAny = userPermissions.canDelete;
+  const canDownloadDbAny = userPermissions.canDownloadDb;
+  const canExportDbAny = userPermissions.canExportDb;
+  const canDownloadReportAny = userPermissions.canDownloadReport;
+
   const canManageAll = canManageAllData(jobTitle);
-  const canEditActivity = canEditActivityData(jobTitle);
-  const canEditInventory = canEditInventoryStockAndTx(jobTitle);
-  const canManageCatalog = canManageInventoryCatalog(jobTitle);
-  const canImportExport = canImportOrExportDatabase(jobTitle);
+  const canEditActivity = canAddAny || canEditAny;
+  const canEditInventory = canAddAny || canEditAny;
+  const canManageCatalog = canManageInventoryCatalog(jobTitle) || canEditAny;
+  const canImportExport = canExportDbAny || canDownloadDbAny;
+  const canDownloadExportInventory = canDownloadReportAny || canDownloadDbAny || canExportDbAny;
+  const canManageDestinations = canManageInventoryDestinations(jobTitle) || canAddAny;
   const canManagePlacements = canManageWorkPlacements(jobTitle);
+  const canEditTeamAuth = canEditTeamAuthorizations(jobTitle);
+
+  const isSavingProfileRef = useRef(false);
+  const autoSyncedTeamUidRef = useRef<string | null>(null);
+  const autoSyncedProfileKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !user ||
+      !profile?.profileCompleted ||
+      !teamMembersLoaded ||
+      !syncStatus.hasRemoteSynced ||
+      isSavingProfileRef.current
+    ) {
+      return;
+    }
+    const userEmailLower = (user.email || '').trim().toLowerCase();
+    const memberUid = (matchedUserMember?.userId || '').trim();
+    const memberEmail = (matchedUserMember?.email || '').trim().toLowerCase();
+    const needsLink =
+      !matchedUserMember ||
+      memberUid !== user.uid ||
+      (Boolean(userEmailLower) && memberEmail !== userEmailLower);
+    if (!needsLink) return;
+    const syncKey = `${user.uid}:${userEmailLower}:${displayName}:${matchedUserMember?.id || 'new'}`;
+    if (autoSyncedTeamUidRef.current === syncKey) return;
+    autoSyncedTeamUidRef.current = syncKey;
+    upsertRegisteredTeamMember(user.uid, {
+      name: matchedUserMember?.name || displayName,
+      email: userEmailLower,
+      role: jobTitle,
+      region,
+      workPlacement: userWorkPlacement,
+      preserveExisting: true,
+    }).catch(() => {});
+  }, [
+    user,
+    profile?.profileCompleted,
+    teamMembersLoaded,
+    syncStatus.hasRemoteSynced,
+    matchedUserMember,
+    displayName,
+    jobTitle,
+    region,
+    userWorkPlacement,
+  ]);
+
+  useEffect(() => {
+    if (
+      !user ||
+      !matchedUserMember ||
+      !profile?.profileCompleted ||
+      !syncStatus.hasRemoteSynced ||
+      isSavingProfileRef.current
+    ) {
+      return;
+    }
+    const nextName = matchedUserMember.name?.trim() || user.displayName;
+    const nextRole = matchedUserMember.role?.trim() || user.jobTitle;
+    const nextRegion = matchedUserMember.region?.trim() || user.region;
+    const nextPlacement = teamMemberWorkPlacement || user.workPlacement;
+    if (
+      nextName !== user.displayName ||
+      nextRole !== user.jobTitle ||
+      nextRegion !== user.region ||
+      nextPlacement !== user.workPlacement
+    ) {
+      updateActiveUserMetadata({
+        uid: user.uid,
+        displayName: nextName,
+        jobTitle: nextRole,
+        region: nextRegion,
+        workPlacement: nextPlacement,
+      });
+    }
+
+    const userEmailLower = (user.email || '').trim().toLowerCase();
+    const profileNeedsSync =
+      sanitizePersonNameOnly(nextName) !== sanitizePersonNameOnly(profile.displayName || '') ||
+      nextRole !== (profile.jobTitle || '').trim() ||
+      nextRegion !== (profile.region || '').trim() ||
+      nextPlacement !== profileWorkPlacement ||
+      (Boolean(userEmailLower) && (profile.email || '').trim().toLowerCase() !== userEmailLower);
+
+    if (profileNeedsSync && nextPlacement) {
+      const pKey = `${user.uid}:${userEmailLower}:${nextName}:${nextRole}:${nextRegion}:${nextPlacement}`;
+      if (autoSyncedProfileKeyRef.current !== pKey) {
+        autoSyncedProfileKeyRef.current = pKey;
+        syncProfileFromTeamMember(user.uid, {
+          email: userEmailLower,
+          displayName: nextName,
+          jobTitle: nextRole,
+          region: nextRegion,
+          workPlacement: nextPlacement,
+        }).catch(() => {});
+      }
+    }
+  }, [
+    user,
+    matchedUserMember,
+    profile?.profileCompleted,
+    profile?.displayName,
+    profile?.jobTitle,
+    profile?.region,
+    profile?.email,
+    syncStatus.hasRemoteSynced,
+    profileWorkPlacement,
+    teamMemberWorkPlacement,
+  ]);
+
+  const openPersonnelNotesCount = useMemo(
+    () => personnelNotes.filter((n) => n.status === 'OPEN').length,
+    [personnelNotes]
+  );
 
   const allUnifiedInventoryFields = useMemo<InventoryField[]>(() => {
     const basePlacements =
       workPlacements.length > 0
         ? workPlacements
+        : inventoryFields.length > 0
+        ? []
         : EiSeedDefaults.defaultWorkPlacements.map((p, idx) => ({
             id: `seed_wp_${idx}`,
             workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
@@ -362,14 +576,16 @@ function PortalContent() {
     [allUnifiedInventoryFields]
   );
 
+  const isAdminRole = jobTitle.toLowerCase().includes('admin');
+  const canChooseAnyPlacementInForms = hasFullPlacement || canManageAll || isAdminRole;
   const modalPlacementOptions = useMemo(
     () =>
-      hasFullPlacement
+      canChooseAnyPlacementInForms
         ? placementOptions
         : userPlacementList.length > 0
         ? userPlacementList
         : placementOptions,
-    [hasFullPlacement, placementOptions, userPlacementList]
+    [canChooseAnyPlacementInForms, placementOptions, userPlacementList]
   );
 
   const {
@@ -472,6 +688,8 @@ function PortalContent() {
     inventoryTransactions,
   ]);
 
+  const teamMembersForPage = teamMembers;
+
   const activeWoCount = useMemo(
     () =>
       scopedWorkOrders.filter((w) => parseWorkOrderStatus(w.status) !== WorkOrderStatus.DONE)
@@ -563,14 +781,35 @@ function PortalContent() {
     return () => window.clearInterval(interval);
   }, [user, profile?.profileCompleted, displayName, teamMembers, showToast]);
 
-  const runAction = async (fn: () => Promise<void>, successMessage?: string) => {
+  const openSpreadsheetSettings = useCallback(() => {
+    setActiveModal({ type: 'SPREADSHEET_SETTINGS' });
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void (async () => {
+        await refreshSheetsSessionOnGestureIfNeeded(true);
+        await flushPendingWrites();
+        await syncFromSpreadsheet();
+      })();
+    }
+  }, []);
+
+  const runAction = async (
+    fn: () => Promise<void>,
+    successMessage?: string,
+    opts?: { rethrow?: boolean }
+  ) => {
     setIsSubmitting(true);
     try {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        await refreshSheetsSessionOnGestureIfNeeded(false);
+      }
       await fn();
       if (successMessage) showToast(successMessage);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan saat menyimpan ke Google Sheets.';
       showToast(msg);
+      if (opts?.rethrow) {
+        throw err instanceof Error ? err : new Error(msg);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -580,6 +819,7 @@ function PortalContent() {
     workOrders: WorkOrder[];
     scmJobs: ScmJob[];
     dailyWorkReports: DailyWorkReport[];
+    filterLabel?: string;
   }) => {
     try {
       const fileName = exportReportsToExcel({
@@ -587,6 +827,7 @@ function PortalContent() {
         scmJobs: filtered?.scmJobs ?? scopedScmJobs,
         dailyWorkReports: filtered?.dailyWorkReports ?? scopedDailyReports,
         briefings,
+        filterLabel: filtered?.filterLabel,
       });
       showToast(`File Excel berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -598,6 +839,7 @@ function PortalContent() {
     workOrders: WorkOrder[];
     scmJobs: ScmJob[];
     dailyWorkReports: DailyWorkReport[];
+    filterLabel?: string;
   }) => {
     try {
       const fileName = exportReportsToPdf({
@@ -605,6 +847,7 @@ function PortalContent() {
         scmJobs: filtered?.scmJobs ?? scopedScmJobs,
         dailyWorkReports: filtered?.dailyWorkReports ?? scopedDailyReports,
         briefings,
+        filterLabel: filtered?.filterLabel,
       });
       showToast(`File PDF berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -615,13 +858,17 @@ function PortalContent() {
   const handleExportInventoryExcel = (
     filteredItems?: InventoryItem[],
     filteredTxs?: InventoryTransaction[],
-    fieldScopeLabel?: string
+    fieldScopeLabel?: string,
+    activeTabScope: InventoryExportScopeTab = 'ALL',
+    catalogItemsScope?: InventoryCatalogItem[]
   ) => {
     try {
       const fileName = exportInventoryToExcel({
         items: filteredItems ?? scopedInventoryItems,
         transactions: filteredTxs ?? scopedInventoryTransactions,
         fieldScopeLabel,
+        activeTab: activeTabScope,
+        catalogItems: catalogItemsScope ?? inventoryCatalog,
       });
       showToast(`Export Inventory Excel berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -632,13 +879,17 @@ function PortalContent() {
   const handleExportInventoryPdf = (
     filteredItems?: InventoryItem[],
     filteredTxs?: InventoryTransaction[],
-    fieldScopeLabel?: string
+    fieldScopeLabel?: string,
+    activeTabScope: InventoryExportScopeTab = 'ALL',
+    catalogItemsScope?: InventoryCatalogItem[]
   ) => {
     try {
       const fileName = exportInventoryToPdf({
         items: filteredItems ?? scopedInventoryItems,
         transactions: filteredTxs ?? scopedInventoryTransactions,
         fieldScopeLabel,
+        activeTab: activeTabScope,
+        catalogItems: catalogItemsScope ?? inventoryCatalog,
       });
       showToast(`Export Inventory PDF berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -646,11 +897,13 @@ function PortalContent() {
     }
   };
 
-  const handleDownloadInventoryDatabase = () => {
+  const handleDownloadInventoryDatabase = (fieldFilters?: string[]) => {
     try {
       const fileName = exportInventoryDatabaseTemplate({
         fields: scopedInventoryFields,
         items: scopedInventoryItems,
+        fieldFilters,
+        restrictedPlacement,
       });
       showToast(`Database Excel Stock berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -660,7 +913,12 @@ function PortalContent() {
 
   const handleDownloadInventoryTransactionsDatabase = (
     txType: 'IN' | 'OUT',
-    fieldFilter?: string
+    fieldFilter?: string,
+    extraFilters?: {
+      fieldFilters?: string[];
+      destinationFilters?: string[];
+      picFilters?: string[];
+    }
   ) => {
     try {
       const fileName = exportInventoryTransactionsDatabase({
@@ -670,6 +928,9 @@ function PortalContent() {
         transactions: scopedInventoryTransactions,
         restrictedPlacement,
         fieldFilter,
+        fieldFilters: extraFilters?.fieldFilters,
+        destinationFilters: extraFilters?.destinationFilters,
+        picFilters: extraFilters?.picFilters,
       });
       showToast(
         `Database Excel ${txType === 'IN' ? 'Barang Masuk (In)' : 'Barang Keluar (Out)'} berhasil diunduh: ${fileName}`
@@ -683,10 +944,14 @@ function PortalContent() {
     }
   };
 
-  const handleExportUnitStatusesExcel = (filteredUnits?: UnitStatusRecord[]) => {
+  const handleExportUnitStatusesExcel = (
+    filteredUnits?: UnitStatusRecord[],
+    filterLabel?: string
+  ) => {
     try {
       const fileName = exportUnitStatusesToExcel({
         unitStatuses: filteredUnits ?? unitStatuses,
+        filterLabel,
       });
       showToast(`Status Unit Excel berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -694,10 +959,14 @@ function PortalContent() {
     }
   };
 
-  const handleExportUnitStatusesPdf = (filteredUnits?: UnitStatusRecord[]) => {
+  const handleExportUnitStatusesPdf = (
+    filteredUnits?: UnitStatusRecord[],
+    filterLabel?: string
+  ) => {
     try {
       const fileName = exportUnitStatusesToPdf({
         unitStatuses: filteredUnits ?? unitStatuses,
+        filterLabel,
       });
       showToast(`Status Unit PDF berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -705,10 +974,14 @@ function PortalContent() {
     }
   };
 
-  const handleDownloadUnitStatusesDatabase = () => {
+  const handleDownloadUnitStatusesDatabase = (
+    filteredUnits?: UnitStatusRecord[],
+    filterLabel?: string
+  ) => {
     try {
       const fileName = exportUnitStatusesDatabaseTemplate({
-        unitStatuses,
+        unitStatuses: filteredUnits ?? unitStatuses,
+        filterLabel,
       });
       showToast(`Database Excel Status Unit berhasil diunduh: ${fileName}`);
     } catch (err) {
@@ -716,8 +989,8 @@ function PortalContent() {
     }
   };
 
-  // Loading Splash Screen
-  if (!authReady || (!needsAuth && user && isLoadingData && !syncStatus.isInitialized)) {
+  // Brief check while local session resolves synchronously
+  if (!authReady) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-b from-[#F1F6FD] to-[#E5EFFC] p-6 text-center">
         <div className="rounded-3xl border border-[#D5E2F4] bg-white px-8 py-7 shadow-xl">
@@ -728,7 +1001,7 @@ function PortalContent() {
           />
           <div className="mt-4 flex items-center justify-center gap-2 text-sm font-bold text-[#1554B5]">
             <Loader2 className="h-4 w-4 animate-spin" />
-            <span>Menghubungkan Google Sheets SCM &amp; EII...</span>
+            <span>Memuat Portal SCM &amp; EII...</span>
           </div>
           <p className="mt-1 text-xs font-semibold text-[#526684]">
             SCM Operation &amp; EII Team • All Field
@@ -738,39 +1011,61 @@ function PortalContent() {
     );
   }
 
-  // Gate 1: Google Sign-In & Google Sheets Token
+  // Gate 1: Google Sign-In (Firebase Auth + Google Sheets OAuth)
   if (needsAuth || !user) {
-    return <AuthPage reconnectMode={Boolean(user && needsAuth)} userEmail={user?.email} />;
+    return (
+      <AuthPage
+        onSignedIn={async () => {
+          await syncFromSpreadsheet();
+        }}
+      />
+    );
   }
 
-  // Gate 2: One-Time Profile Setup
+  // Gate 2: Worker Profile Setup (Pick from Team Member or register new member to Google Sheets)
   if (!profile || !profile.profileCompleted || !userWorkPlacement) {
     return (
       <ProfileSetupPage
         userEmail={user.email || ''}
-        initialName={
-          profile?.displayName || user.displayName || user.email?.split('@')[0] || ''
-        }
-        initialJobTitle={profile?.jobTitle || EiSeedDefaults.DEFAULT_JOB_TITLE}
-        initialRegion={profile?.region || EiSeedDefaults.DEFAULT_REGION}
-        initialWorkPlacement={profile?.workPlacement || ''}
+        initialName={profile?.displayName || user.displayName || ''}
+        initialJobTitle={profile?.jobTitle || user.jobTitle || EiSeedDefaults.DEFAULT_JOB_TITLE}
+        initialRegion={profile?.region || user.region || EiSeedDefaults.DEFAULT_REGION}
+        initialWorkPlacement={profile?.workPlacement || user.workPlacement || ''}
+        teamMembers={teamMembers}
         placementOptions={placementOptions}
+        regionOptions={regionOptions}
         isSubmitting={isSubmitting}
         externalError={errorMessage || syncStatus.syncError}
         onSaveProfile={async (workerName, selectedJob, selectedRegion, selectedPlacement) => {
+          isSavingProfileRef.current = true;
           setIsSubmitting(true);
           try {
-            await completeWorkerProfile(
-              user.uid,
-              workerName,
-              selectedJob,
-              selectedRegion,
-              selectedPlacement
-            );
+            if (typeof navigator === 'undefined' || navigator.onLine) {
+              await refreshSheetsSessionOnGestureIfNeeded(false);
+            }
+            await ensureWorkspaceSeeded(user.uid, workerName);
+            await ensureInventoryDefaultsSeeded(user.uid);
+            const regRes = await registerOrSyncProfileAndTeamMember(user.uid, {
+              name: workerName,
+              email: user.email || '',
+              jobTitle: selectedJob,
+              region: selectedRegion,
+              workPlacement: selectedPlacement,
+            });
+            updateActiveUserMetadata({
+              uid: user.uid,
+              displayName: workerName,
+              jobTitle: selectedJob,
+              region: selectedRegion,
+              workPlacement: selectedPlacement,
+            });
             showToast(
-              'Profil & penempatan kerja tersimpan. Selamat datang di SCM Operation & EII Team!'
+              regRes.syncedRemote
+                ? `Profil ${workerName} tersimpan sinkron ke Google Sheets. Selamat datang!`
+                : `Profil ${workerName} aktif dan otomatis disinkronkan ke Google Sheets.`
             );
           } finally {
+            isSavingProfileRef.current = false;
             setIsSubmitting(false);
           }
         }}
@@ -959,6 +1254,31 @@ function PortalContent() {
     });
   };
 
+  const aiRuntimeContext: AiWorkspaceRuntimeContext = {
+    userId: user.uid,
+    displayName,
+    jobTitle,
+    region,
+    userWorkPlacement,
+    userPlacementList,
+    hasFullPlacement,
+    canEditActivity,
+    canEditInventory,
+    allPlacements: placementOptions,
+    workOrders: scopedWorkOrders,
+    dailyWorkReports: scopedDailyReports,
+    scmJobs: scopedScmJobs,
+    inventoryFields: scopedInventoryFields,
+    inventoryItems: scopedInventoryItems,
+    inventoryTransactions: scopedInventoryTransactions,
+    inventoryDestinations,
+    unitStatuses,
+    nextWoCodeNumber,
+    nextDwrCodeNumber,
+    nextScmCodeNumber,
+    onToast: (msg) => showToast(msg),
+  };
+
   return (
     <AppLayout
       activeTab={activeTab}
@@ -971,7 +1291,7 @@ function PortalContent() {
       inventoryItemCount={scopedInventoryItems.length}
       lastSyncedAt={syncStatus.lastSyncedAt}
       onOpenWaReminder={() => setActiveModal({ type: 'WA_REMINDER' })}
-      onOpenSpreadsheetSettings={() => setActiveModal({ type: 'SPREADSHEET_SETTINGS' })}
+      onOpenSpreadsheetSettings={openSpreadsheetSettings}
       onSignOutClick={() => setActiveModal({ type: 'SIGN_OUT_CONFIRM' })}
     >
       {/* Google Sheets Sync Error Banner (if any) */}
@@ -983,7 +1303,7 @@ function PortalContent() {
           </div>
           <button
             type="button"
-            onClick={() => setActiveModal({ type: 'SPREADSHEET_SETTINGS' })}
+            onClick={openSpreadsheetSettings}
             className="shrink-0 rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-[#1554B5] shadow-2xs"
           >
             Cek Sheets
@@ -1007,11 +1327,13 @@ function PortalContent() {
           region={region}
           workPlacement={userWorkPlacement}
           canEdit={canEditActivity}
+          canEditInventory={canEditInventory}
           canManageBriefings={canManageAll}
-          canExport={canImportExport}
+          canExport={canDownloadReportAny || canExportDbAny}
           currentWorkStatus={currentWorkStatus}
           currentWorkNote={currentWorkNote}
           activeWoCount={activeWoCount}
+          openNotesCount={openPersonnelNotesCount}
           inventoryItemCount={scopedInventoryItems.length}
           unitStatusCount={unitStatuses.length}
           teamMembers={scopedTeamMembers}
@@ -1019,13 +1341,9 @@ function PortalContent() {
           dailyWorkReports={scopedDailyReports}
           scmJobs={scopedScmJobs}
           briefings={effectiveBriefings}
-          onNotificationClick={() => {
-            showToast(
-              `${activeWoCount} Work Order aktif • ${scopedDailyReports.length} Daily Report • ${scopedInventoryItems.length} Item Inventory`
-            );
-          }}
+          onNotificationClick={() => setActiveModal({ type: 'PERSONNEL_NOTES' })}
           onOpenWaReminder={() => setActiveModal({ type: 'WA_REMINDER' })}
-          onOpenSpreadsheetSettings={() => setActiveModal({ type: 'SPREADSHEET_SETTINGS' })}
+          onOpenSpreadsheetSettings={openSpreadsheetSettings}
           onSignOutClick={() => setActiveModal({ type: 'SIGN_OUT_CONFIRM' })}
           onOpenWorkStatus={() =>
             setActiveModal({ type: 'WORK_STATUS', initialPersonName: displayName })
@@ -1044,14 +1362,15 @@ function PortalContent() {
             setActiveTab('AKTIVITAS');
           }}
           onOpenInventoryTab={() => setActiveTab('INVENTORY')}
+          onOpenInventoryInInput={() => {
+            setInventoryInitialAction('IN');
+            setActiveTab('INVENTORY');
+          }}
+          onOpenInventoryOutInput={() => {
+            setInventoryInitialAction('OUT');
+            setActiveTab('INVENTORY');
+          }}
           onOpenUnitStatusTab={() => setActiveTab('UNIT_STATUS')}
-          onOpenDailyReportInput={() =>
-            setActiveModal({
-              type: 'DAILY_REPORT',
-              mode: 'create',
-              category: DailyReportCategory.DAILY_INSPECTION,
-            })
-          }
           onOpenPm={() => {
             setSelectedWoFilter(WorkOrderCategory.PM);
             setActivitySubTab('EII_WORK');
@@ -1069,10 +1388,8 @@ function PortalContent() {
           }}
           onOpenPositionsTab={() => setActiveTab('POSISI')}
           onOpenTeamTab={() => setActiveTab('TIM')}
-          onExportExcel={() => handleExportExcel()}
-          onExportPdf={() => handleExportPdf()}
-          onExportInventoryExcel={() => handleExportInventoryExcel()}
-          onExportInventoryPdf={() => handleExportInventoryPdf()}
+          onExportExcel={() => setActiveModal({ type: 'REPORT_EXPORT_FILTER', format: 'EXCEL' })}
+          onExportPdf={() => setActiveModal({ type: 'REPORT_EXPORT_FILTER', format: 'PDF' })}
           onEditBriefing={(notice) => setActiveModal({ type: 'BRIEFING', briefing: notice })}
           onAddBriefing={() => setActiveModal({ type: 'BRIEFING', briefing: null })}
           onCycleWorkOrderStatus={confirmAndCycleWorkOrder}
@@ -1229,9 +1546,15 @@ function PortalContent() {
           destinations={inventoryDestinations}
           defaultPicName={displayName}
           preferredDefaultField={userPlacementList[0] || ''}
-          canEdit={canEditInventory}
+          initialOpenAction={inventoryInitialAction}
+          onConsumeInitialAction={() => setInventoryInitialAction(null)}
+          canAdd={canAddAny}
+          canEdit={canEditAny}
+          canDelete={canDeleteAny}
           canManageCatalog={canManageCatalog}
           canImportExport={canImportExport}
+          canDownloadExport={canDownloadExportInventory}
+          canManageDestinations={canManageDestinations}
           canManagePlacements={canManagePlacements}
           restrictedPlacement={restrictedPlacement}
           allowedPlacements={allowedUserPlacements}
@@ -1246,7 +1569,8 @@ function PortalContent() {
           onUpdateField={async (existing, params) => {
             await runAction(
               () => handleUpdateUnifiedField(existing, params),
-              `Penempatan / Field "${params.name}" berhasil diperbarui di Tim & Inventory.`
+              `Penempatan / Field "${params.name}" berhasil diperbarui di Tim & Inventory.`,
+              { rethrow: true }
             );
           }}
           onDeleteField={async (fieldId) => {
@@ -1272,7 +1596,8 @@ function PortalContent() {
               async () => {
                 await updateCatalogItem(user.uid, existing, params);
               },
-              `Katalog "${params.itemNumber}" diperbarui untuk seluruh Field.`
+              `Katalog "${params.itemNumber}" diperbarui untuk seluruh Field.`,
+              { rethrow: true }
             );
           }}
           onDeleteCatalogItem={async (catalogId) => {
@@ -1301,7 +1626,8 @@ function PortalContent() {
           onUpdateItem={async (existing, params) => {
             await runAction(
               () => updateInventoryItem(user.uid, existing, params),
-              `Stock "${params.itemNumber}" berhasil diperbarui.`
+              `Stock "${params.itemNumber}" berhasil diperbarui.`,
+              { rethrow: true }
             );
           }}
           onDeleteItem={async (itemId) => {
@@ -1320,13 +1646,24 @@ function PortalContent() {
           onAddTransaction={async (params) => {
             await runAction(
               () => addInventoryTransaction(user.uid, params),
-              `Transaksi barang ${params.txType === 'IN' ? 'Masuk (In)' : 'Keluar (Out)'} tersimpan ke Google Sheets.`
+              `Transaksi barang ${params.txType === 'IN' ? 'Masuk (In)' : 'Keluar (Out)'} tersimpan ke Google Sheets.`,
+              { rethrow: true }
+            );
+          }}
+          onAddTransactionsBatch={async (params) => {
+            await runAction(
+              async () => {
+                await addInventoryTransactionsBatch(user.uid, params);
+              },
+              `${params.lines.length} barang ${params.txType === 'IN' ? 'Masuk (In)' : 'Keluar (Out)'} tersimpan ke Google Sheets.`,
+              { rethrow: true }
             );
           }}
           onUpdateTransaction={async (existing, params) => {
             await runAction(
               () => updateInventoryTransaction(user.uid, existing, params),
-              'Transaksi inventory berhasil diperbarui.'
+              'Transaksi inventory berhasil diperbarui.',
+              { rethrow: true }
             );
           }}
           onDeleteTransaction={async (txId) => {
@@ -1366,11 +1703,11 @@ function PortalContent() {
                 ),
             });
           }}
-          onExportInventoryExcel={(itemsArg, txsArg, fieldLabel) =>
-            handleExportInventoryExcel(itemsArg, txsArg, fieldLabel)
+          onExportInventoryExcel={(itemsArg, txsArg, fieldLabel, activeTabScope, catalogArg) =>
+            handleExportInventoryExcel(itemsArg, txsArg, fieldLabel, activeTabScope, catalogArg)
           }
-          onExportInventoryPdf={(itemsArg, txsArg, fieldLabel) =>
-            handleExportInventoryPdf(itemsArg, txsArg, fieldLabel)
+          onExportInventoryPdf={(itemsArg, txsArg, fieldLabel, activeTabScope, catalogArg) =>
+            handleExportInventoryPdf(itemsArg, txsArg, fieldLabel, activeTabScope, catalogArg)
           }
           onDownloadDatabase={handleDownloadInventoryDatabase}
           onImportDatabase={async (params) => {
@@ -1401,6 +1738,11 @@ function PortalContent() {
         <UnitStatusPage
           unitStatuses={unitStatuses}
           canManage={canManageAll}
+          canAdd={canAddAny}
+          canEdit={canEditAny}
+          canDelete={canDeleteAny}
+          canExport={canDownloadReportAny || canExportDbAny}
+          canDownloadDb={canDownloadDbAny}
           onAddUnit={() => setActiveModal({ type: 'UNIT_STATUS', unit: null })}
           onEditUnit={(unit) => setActiveModal({ type: 'UNIT_STATUS', unit })}
           onDeleteUnit={async (unitId) => {
@@ -1421,41 +1763,52 @@ function PortalContent() {
         <PositionsPage
           teamMembers={scopedTeamMembers}
           workStatusLogs={scopedWorkStatusLogs}
+          personnelNotes={personnelNotes}
           userWorkPlacement={userWorkPlacement}
           hasFullPlacementAccess={hasFullPlacement}
-          canEdit={canManageAll}
+          canEdit={canEditAny || canAddAny}
           onOpenUpdateStatus={(personName) =>
             setActiveModal({
               type: 'WORK_STATUS',
               initialPersonName: personName || displayName,
             })
           }
-          onDeletePerson={async (personName, matchingMemberId, matchingLogIds) => {
-            setConfirmDialog({
-              title: `Hapus ${personName}?`,
-              message: `Data personel ${personName} dan seluruh riwayat posisinya akan dihapus dari Google Sheets.`,
-              confirmLabel: 'Ya, Hapus Personel',
-              tone: 'danger',
-              onConfirm: () =>
-                runAction(
-                  () => deletePersonPositionsAndMember(user.uid, matchingMemberId, matchingLogIds),
-                  `${personName} berhasil dihapus dari Posisi Kerja & Tim.`
-                ),
-            });
-          }}
-          onDeleteLog={async (logId) => {
-            setConfirmDialog({
-              title: 'Hapus Log Posisi?',
-              message: 'Riwayat log posisi ini akan dihapus dari Google Sheets.',
-              confirmLabel: 'Hapus Log',
-              tone: 'danger',
-              onConfirm: () =>
-                runAction(
-                  () => deleteWorkStatusLog(user.uid, logId),
-                  'Riwayat log posisi berhasil dihapus.'
-                ),
-            });
-          }}
+          onOpenPersonnelNotes={() => setActiveModal({ type: 'PERSONNEL_NOTES' })}
+          onDeletePerson={
+            canDeleteAny
+              ? async (personName, matchingMemberId, matchingLogIds) => {
+                  setConfirmDialog({
+                    title: `Hapus ${personName}?`,
+                    message: `Data personel ${personName} dan seluruh riwayat posisinya akan dihapus dari Google Sheets.`,
+                    confirmLabel: 'Ya, Hapus Personel',
+                    tone: 'danger',
+                    onConfirm: () =>
+                      runAction(
+                        () =>
+                          deletePersonPositionsAndMember(user.uid, matchingMemberId, matchingLogIds),
+                        `${personName} berhasil dihapus dari Posisi Kerja & Tim.`
+                      ),
+                  });
+                }
+              : undefined
+          }
+          onDeleteLog={
+            canDeleteAny
+              ? async (logId) => {
+                  setConfirmDialog({
+                    title: 'Hapus Log Posisi?',
+                    message: 'Riwayat log posisi ini akan dihapus dari Google Sheets.',
+                    confirmLabel: 'Hapus Log',
+                    tone: 'danger',
+                    onConfirm: () =>
+                      runAction(
+                        () => deleteWorkStatusLog(user.uid, logId),
+                        'Riwayat log posisi berhasil dihapus.'
+                      ),
+                  });
+                }
+              : undefined
+          }
         />
       )}
 
@@ -1465,10 +1818,12 @@ function PortalContent() {
           scmJobs={scopedScmJobs}
           dailyWorkReports={scopedDailyReports}
           briefings={effectiveBriefings}
+          teamMembers={scopedTeamMembers}
+          placementOptions={placementOptions}
           inventoryFields={scopedInventoryFields}
           inventoryItems={scopedInventoryItems}
           inventoryTransactions={scopedInventoryTransactions}
-          canExport={canImportExport}
+          canExport={canDownloadReportAny || canExportDbAny}
           restrictedPlacement={restrictedPlacement}
           allowedPlacements={allowedUserPlacements}
           onExportExcel={handleExportExcel}
@@ -1484,9 +1839,18 @@ function PortalContent() {
 
       {activeTab === 'TIM' && (
         <TeamPage
-          teamMembers={scopedTeamMembers}
+          teamMembers={teamMembersForPage}
+          onlineUsers={onlineUsers}
+          currentUser={{
+            uid: user.uid,
+            email: user.email,
+            displayName,
+          }}
           workPlacements={workPlacements}
-          canEdit={canManageAll}
+          regions={regions}
+          canAdd={canAddAny}
+          canEdit={canEditAny}
+          canDelete={canDeleteAny}
           canManagePlacements={canManagePlacements}
           userWorkPlacement={userWorkPlacement}
           hasFullPlacementAccess={hasFullPlacement}
@@ -1532,6 +1896,24 @@ function PortalContent() {
                 ),
             });
           }}
+          onAddRegion={async (name, description) => {
+            const created = await addRegion(user.uid, { name, description });
+            showToast(`Wilayah "${created.name}" berhasil ditambahkan ke Google Sheets.`);
+            return created;
+          }}
+          onDeleteRegion={async (regionId, regionName) => {
+            setConfirmDialog({
+              title: `Hapus Wilayah "${regionName}"?`,
+              message: 'Data wilayah ini akan dihapus dari sheet regions di Google Sheets.',
+              confirmLabel: 'Hapus Wilayah',
+              tone: 'danger',
+              onConfirm: () =>
+                runAction(
+                  () => deleteRegion(user.uid, regionId),
+                  `Wilayah "${regionName}" berhasil dihapus.`
+                ),
+            });
+          }}
           onOpenWorkStatus={() =>
             setActiveModal({ type: 'WORK_STATUS', initialPersonName: displayName })
           }
@@ -1547,13 +1929,14 @@ function PortalContent() {
           mode={activeModal.mode}
           initialCategory={activeModal.category}
           existingWorkOrder={activeModal.workOrder}
-          teamMembers={scopedTeamMembers}
+          teamMembers={canChooseAnyPlacementInForms ? teamMembers : scopedTeamMembers}
           defaultTechnicianName={displayName}
           placementOptions={modalPlacementOptions}
           defaultWorkPlacement={
             hasFullPlacement ? '' : userPlacementList.length === 1 ? userPlacementList[0] : ''
           }
-          allowSelectPlacement={hasFullPlacement || userPlacementList.length > 1}
+          allowSelectPlacement={canChooseAnyPlacementInForms || userPlacementList.length > 1}
+          allowAllWorkPlacements={canChooseAnyPlacementInForms}
           canEdit={canEditActivity}
           isSubmitting={isSubmitting}
           onClose={() => setActiveModal(null)}
@@ -1632,14 +2015,15 @@ function PortalContent() {
           mode={activeModal.mode}
           initialCategory={activeModal.category}
           existingReport={activeModal.report}
-          teamMembers={scopedTeamMembers}
+          teamMembers={canChooseAnyPlacementInForms ? teamMembers : scopedTeamMembers}
           defaultTechnicianName={displayName}
           placementOptions={modalPlacementOptions}
           defaultWorkPlacement={
             hasFullPlacement ? '' : userPlacementList.length === 1 ? userPlacementList[0] : ''
           }
-          allowSelectPlacement={hasFullPlacement || userPlacementList.length > 1}
-          restrictedPlacement={restrictedPlacement}
+          allowSelectPlacement={canChooseAnyPlacementInForms || userPlacementList.length > 1}
+          allowAllWorkPlacements={canChooseAnyPlacementInForms}
+          restrictedPlacement={canChooseAnyPlacementInForms ? null : restrictedPlacement}
           canEdit={canEditActivity}
           isSubmitting={isSubmitting}
           onClose={() => setActiveModal(null)}
@@ -1721,13 +2105,14 @@ function PortalContent() {
           mode={activeModal.mode}
           initialCategory={activeModal.category}
           existingScmJob={activeModal.scmJob}
-          teamMembers={scopedTeamMembers}
+          teamMembers={canChooseAnyPlacementInForms ? teamMembers : scopedTeamMembers}
           defaultPicName={displayName}
           placementOptions={modalPlacementOptions}
           defaultWorkPlacement={
             hasFullPlacement ? '' : userPlacementList.length === 1 ? userPlacementList[0] : ''
           }
-          allowSelectPlacement={hasFullPlacement || userPlacementList.length > 1}
+          allowSelectPlacement={canChooseAnyPlacementInForms || userPlacementList.length > 1}
+          allowAllWorkPlacements={canChooseAnyPlacementInForms}
           canEdit={canEditActivity}
           isSubmitting={isSubmitting}
           onClose={() => setActiveModal(null)}
@@ -1876,7 +2261,10 @@ function PortalContent() {
           availableRoles={allJobTitles}
           workPlacements={workPlacements}
           placementNames={placementOptions}
-          canEdit={canManageAll}
+          regionOptions={regionOptions}
+          canEdit={activeModal.member ? canEditAny : canAddAny}
+          canDelete={canDeleteAny}
+          canEditAuthorizations={canEditTeamAuth}
           canManagePlacements={canManagePlacements}
           restrictedPlacement={restrictedPlacement}
           isSubmitting={isSubmitting}
@@ -1897,7 +2285,16 @@ function PortalContent() {
               `Penempatan Kerja "${placementName}" berhasil dihapus dari Tim & Inventory.`
             );
           }}
-          onSubmit={async ({ name, role, specialty, whatsappNumber, workPlacement }) => {
+          onSubmit={async ({
+            name,
+            email,
+            role,
+            region: memberRegion,
+            specialty,
+            whatsappNumber,
+            workPlacement,
+            permissions,
+          }) => {
             const existing = activeModal.member;
             await runAction(async () => {
               if (existing) {
@@ -1908,7 +2305,11 @@ function PortalContent() {
                   role,
                   specialty,
                   whatsappNumber,
-                  workPlacement
+                  workPlacement,
+                  memberRegion,
+                  permissions,
+                  email,
+                  canEditTeamAuth
                 );
                 showToast(`Data anggota ${name} berhasil diperbarui.`);
               } else {
@@ -1919,7 +2320,10 @@ function PortalContent() {
                   specialty,
                   whatsappNumber,
                   nextTeamSortOrder,
-                  workPlacement
+                  workPlacement,
+                  memberRegion,
+                  canEditTeamAuth ? permissions : defaultPermissionsForRole(role),
+                  email
                 );
                 showToast(`Anggota baru ${name} ditambahkan ke tim.`);
               }
@@ -1927,7 +2331,7 @@ function PortalContent() {
             });
           }}
           onDelete={
-            activeModal.member
+            activeModal.member && canDeleteAny
               ? async () => {
                   const member = activeModal.member!;
                   const targetKey = sanitizePersonNameOnly(member.name).toLowerCase();
@@ -1950,7 +2354,8 @@ function PortalContent() {
         <UnitStatusFormModal
           existingUnit={activeModal.unit}
           nextOrder={nextUnitOrder}
-          canEdit={canManageAll}
+          regionOptions={regionOptions}
+          canEdit={activeModal.unit ? canEditAny : canAddAny}
           isSubmitting={isSubmitting}
           onClose={() => setActiveModal(null)}
           onSubmit={async (payload) => {
@@ -1967,7 +2372,7 @@ function PortalContent() {
             });
           }}
           onDelete={
-            activeModal.unit
+            activeModal.unit && canDeleteAny
               ? async () => {
                   const target = activeModal.unit!;
                   await runAction(async () => {
@@ -1983,6 +2388,7 @@ function PortalContent() {
 
       {activeModal?.type === 'UNIT_STATUS_IMPORT' && (
         <UnitStatusImportModal
+          unitStatuses={unitStatuses}
           onDownloadDatabase={handleDownloadUnitStatusesDatabase}
           onImportRows={async (rows, onProgress) => {
             const res = await importUnitStatusesBatch(user.uid, {
@@ -1993,6 +2399,22 @@ function PortalContent() {
               `Import Status Unit selesai: ${res.createdCount} unit baru, ${res.updatedCount} diperbarui di Google Sheets.`
             );
           }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal?.type === 'REPORT_EXPORT_FILTER' && (
+        <ReportExportFilterModal
+          initialFormat={activeModal.format}
+          workOrders={scopedWorkOrders}
+          dailyWorkReports={scopedDailyReports}
+          scmJobs={scopedScmJobs}
+          teamMembers={scopedTeamMembers}
+          placementOptions={placementOptions}
+          allowedPlacements={allowedUserPlacements}
+          restrictedPlacement={restrictedPlacement}
+          onExportExcel={handleExportExcel}
+          onExportPdf={handleExportPdf}
           onClose={() => setActiveModal(null)}
         />
       )}
@@ -2011,23 +2433,59 @@ function PortalContent() {
         />
       )}
 
+      {activeModal?.type === 'PERSONNEL_NOTES' && (
+        <PersonnelNotesModal
+          notes={personnelNotes}
+          teamMembers={teamMembers}
+          currentUserName={displayName}
+          userWorkPlacement={userWorkPlacement}
+          placementOptions={placementOptions}
+          canAdd={canAddAny}
+          canEdit={canEditAny}
+          canDelete={canDeleteAny || canManageAll}
+          isSubmitting={isSubmitting}
+          onClose={() => setActiveModal(null)}
+          onAddNote={async (payload) => {
+            await runAction(
+              async () => {
+                await addPersonnelNote(user.uid, payload);
+              },
+              `Catatan personil untuk "${payload.recipientName}" tersimpan ke Google Sheets.`,
+              { rethrow: true }
+            );
+          }}
+          onToggleStatus={async (note) => {
+            await runAction(async () => {
+              const next = await togglePersonnelNoteStatus(user.uid, note);
+              showToast(
+                next === 'DONE'
+                  ? 'Catatan personil ditandai selesai.'
+                  : 'Catatan personil dibuka kembali.'
+              );
+            });
+          }}
+          onDeleteNote={async (noteId) => {
+            setConfirmDialog({
+              title: 'Hapus Catatan Personil?',
+              message: 'Catatan antar personil ini akan dihapus dari Google Sheets.',
+              confirmLabel: 'Hapus Catatan',
+              tone: 'danger',
+              onConfirm: () =>
+                runAction(
+                  () => deletePersonnelNote(user.uid, noteId),
+                  'Catatan personil berhasil dihapus.'
+                ),
+            });
+          }}
+        />
+      )}
+
       {activeModal?.type === 'SPREADSHEET_SETTINGS' && (
         <SpreadsheetSettingsModal
           syncStatus={syncStatus}
+          userEmail={user.email}
+          hasSheetsToken={hasSheetsToken}
           onSyncNow={syncFromSpreadsheet}
-          onSwitchSpreadsheet={switchSpreadsheet}
-          onCreateNewSpreadsheet={async (title) => {
-            await createAndSwitchToNewSpreadsheet(title);
-            const fallbackName = user.displayName || user.email?.split('@')[0] || 'Supervisor Team';
-            await completeWorkerProfile(
-              user.uid,
-              displayName,
-              jobTitle,
-              region,
-              userWorkPlacement
-            );
-            await ensureInventoryDefaultsSeededSafe(user.uid, fallbackName);
-          }}
           onClose={() => setActiveModal(null)}
           onToast={(msg) => showToast(msg)}
         />
@@ -2041,12 +2499,12 @@ function PortalContent() {
                 <LogOut className="h-5 w-5" />
               </div>
               <div>
-                <h3 className="text-base font-extrabold text-[#162742]">Keluar dari Akun?</h3>
-                <p className="text-xs text-[#526684]">{user.email || displayName}</p>
+                <h3 className="text-base font-extrabold text-[#162742]">Keluar Akun Google?</h3>
+                <p className="text-xs text-[#526684]">{displayName} • {userWorkPlacement}</p>
               </div>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-[#526684]">
-              Seluruh data yang sudah tersimpan di Google Spreadsheet akan tetap aman dan siap disinkronkan kembali kapan saja.
+              Seluruh data di Google Sheets tetap aman. Anda dapat masuk kembali kapan saja dengan akun Google Anda.
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <button
@@ -2060,6 +2518,11 @@ function PortalContent() {
                 type="button"
                 onClick={async () => {
                   setActiveModal(null);
+                  await sendPresenceOfflineAsync({
+                    userId: user.uid,
+                    email: (user.email || '').trim().toLowerCase(),
+                    name: displayName,
+                  });
                   await signOutAccount();
                 }}
                 className="rounded-xl bg-[#E11D48] px-4 py-2 text-xs font-bold text-white hover:bg-rose-700"
@@ -2157,15 +2620,11 @@ function PortalContent() {
           </button>
         </div>
       )}
+
+      {/* Floating SINERCO AI ASSISTANT on every authenticated page */}
+      <SinercoAiAssistant runtimeContext={aiRuntimeContext} />
     </AppLayout>
   );
-}
-
-async function ensureInventoryDefaultsSeededSafe(userId: string, fallbackName: string) {
-  const { ensureWorkspaceSeeded } = await import('./services/userProfileService');
-  const { ensureInventoryDefaultsSeeded } = await import('./services/inventoryService');
-  await ensureWorkspaceSeeded(userId, fallbackName);
-  await ensureInventoryDefaultsSeeded(userId);
 }
 
 export default function App() {

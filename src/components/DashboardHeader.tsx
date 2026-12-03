@@ -20,6 +20,7 @@ interface DashboardHeaderProps {
   currentWorkStatus: WorkPositionStatus;
   currentWorkNote: string;
   activeWoCount: number;
+  openNotesCount?: number;
   onNotificationClick: () => void;
   onWhatsAppReminderClick: () => void;
   onSpreadsheetClick?: () => void;
@@ -55,6 +56,7 @@ export function DashboardHeaderWithCards({
   currentWorkStatus,
   currentWorkNote,
   activeWoCount,
+  openNotesCount = 0,
   onNotificationClick,
   onWhatsAppReminderClick,
   onSpreadsheetClick,
@@ -136,11 +138,15 @@ export function DashboardHeaderWithCards({
             <button
               type="button"
               onClick={onNotificationClick}
-              title="Notifikasi status tim"
+              title="Catatan & Notifikasi Antar Personil"
               className="relative flex h-10 w-10 items-center justify-center rounded-full border border-white/25 bg-white/15 text-white transition hover:bg-white/25"
             >
               <Bell className="h-4 w-4" />
-              <span className="absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full border-2 border-[#2573E8] bg-[#E11D48]" />
+              {openNotesCount > 0 && (
+                <span className="absolute -top-1 -right-1 flex min-w-[18px] items-center justify-center rounded-full border-2 border-[#2573E8] bg-[#E11D48] px-1 text-[9px] leading-none font-extrabold text-white tabular-nums">
+                  {openNotesCount > 99 ? '99+' : openNotesCount}
+                </span>
+              )}
             </button>
 
             <div

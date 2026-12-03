@@ -1,0 +1,22 @@
+{
+  "appId": "com.sinerco.scmeii",
+  "appName": "SCM Operation & EII",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "accounts.google.com",
+      "*.google.com",
+      "*.googleapis.com",
+      "*.firebaseapp.com",
+      "*.web.app",
+      "gen-lang-client-0343191567.firebaseapp.com",
+      "scm-ops-eii.web.app"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

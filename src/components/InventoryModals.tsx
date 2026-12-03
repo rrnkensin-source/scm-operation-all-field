@@ -4,35 +4,45 @@ import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  Calendar,
   Check,
+  CheckSquare,
   Download,
   Edit3,
   FileSpreadsheet,
+  Filter,
+  Minus,
   Package,
   Plus,
   QrCode,
   Search,
+  Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
   computeInventoryStockSummaries,
-  formatIndonesianDate,
+  formatDisplayDate,
   formatRupiah,
+  toDateInputValue,
   type InventoryCatalogItem,
   type InventoryDestination,
   type InventoryField,
   type InventoryItem,
   type InventoryTransaction,
 } from '../models/eiModels';
-import type {
-  ExcelImportStockRow,
-  ExcelImportTransactionRow,
-  ImportBatchProgress,
+import {
+  NEGATIVE_STOCK_ERROR_MESSAGE,
+  type BatchTransactionLineInput,
+  type ExcelImportStockRow,
+  type ExcelImportTransactionRow,
+  type ImportBatchProgress,
 } from '../services/inventoryService';
 import { parseInventoryDatabaseExcel, parseInventoryTransactionsExcel } from '../utils/reportExporter';
+import { matchesSmartSearch, parseVoiceInventoryInstruction } from '../utils/voiceSearch';
 import { QrScannerModal } from './QrScannerModal';
+import { VoiceSearchButton } from './VoiceSearchButton';
 
 /* ---------------- Field Modal (+ Tambah & Edit Field) ---------------- */
 
@@ -668,9 +678,11 @@ interface InventoryTransactionModalProps {
   transactions: InventoryTransaction[];
   destinations: InventoryDestination[];
   defaultPicName: string;
+  preferredFieldName?: string;
   existingTx?: InventoryTransaction | null;
   preselectedItemId?: string;
   prefillItemNumber?: string;
+  startScanner?: boolean;
   canEdit: boolean;
   canManageDestinations?: boolean;
   onCreateManualItem: (params: {
@@ -699,8 +711,39 @@ interface InventoryTransactionModalProps {
     txDate: string;
     notes: string;
   }) => Promise<void>;
+  onSaveBatch?: (params: {
+    txType: 'IN' | 'OUT';
+    fieldId?: string;
+    fieldName: string;
+    destination: string;
+    picName: string;
+    txDate: string;
+    notes: string;
+    lines: BatchTransactionLineInput[];
+  }) => Promise<void>;
   onDelete?: (tx: InventoryTransaction) => Promise<void>;
   onClose: () => void;
+}
+
+interface BatchLineDraft {
+  lineKey: string;
+  itemId?: string;
+  itemNumber: string;
+  itemName: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  qrCode: string;
+  isNewDraft?: boolean;
+}
+
+function parseDestinationSelection(raw: string | undefined, fallback: string): string[] {
+  const tokens = (raw || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length > 0) return Array.from(new Set(tokens));
+  return fallback ? [fallback] : [];
 }
 
 export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps> = ({
@@ -710,18 +753,22 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
   transactions,
   destinations,
   defaultPicName,
+  preferredFieldName,
   existingTx,
   preselectedItemId,
   prefillItemNumber,
+  startScanner = false,
   canEdit,
   canManageDestinations = false,
   onCreateManualItem,
   onAddDestination,
   onOpenManageDestinations,
   onSave,
+  onSaveBatch,
   onDelete,
   onClose,
 }) => {
+  const isEditMode = Boolean(existingTx);
   const summaries = useMemo(
     () => computeInventoryStockSummaries(items, transactions),
     [items, transactions]
@@ -737,25 +784,44 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
     return null;
   }, [existingTx, preselectedItemId, items]);
 
+  const initialFieldName = useMemo(() => {
+    if (existingTx?.fieldName) return existingTx.fieldName;
+    if (initialMatchedItem?.fieldName) return initialMatchedItem.fieldName;
+    if (preferredFieldName && preferredFieldName !== 'ALL') return preferredFieldName;
+    return fields[0]?.name || 'Medco Fariz';
+  }, [existingTx, initialMatchedItem, preferredFieldName, fields]);
+
+  // Shared header state
+  const [selectedFieldName, setSelectedFieldName] = useState(initialFieldName);
+  const [picName, setPicName] = useState(existingTx?.picName ?? defaultPicName);
+  const [txDateInput, setTxDateInput] = useState(() =>
+    toDateInputValue(existingTx?.txDate ?? new Date())
+  );
+  const [notes, setNotes] = useState(existingTx?.notes ?? '');
+
+  // OUT multi-select MP destinations with search; IN independent source
+  const [selectedDestinations, setSelectedDestinations] = useState<string[]>(() =>
+    txType === 'OUT'
+      ? parseDestinationSelection(existingTx?.destination, destinations[0]?.name ?? 'MP 7117')
+      : []
+  );
+  const [inSource, setInSource] = useState(
+    txType === 'IN' ? existingTx?.destination ?? 'Warehouse Pusat' : ''
+  );
+  const [destSearch, setDestSearch] = useState('');
+  const [showQuickAddDest, setShowQuickAddDest] = useState(false);
+  const [quickDestName, setQuickDestName] = useState('');
+
+  // Edit single-row state
   const [selectedItemId, setSelectedItemId] = useState(
     existingTx?.itemId ?? initialMatchedItem?.id ?? ''
   );
   const [searchTerm, setSearchTerm] = useState(
     existingTx
       ? `${existingTx.itemNumber} - ${existingTx.itemName}`
-      : initialMatchedItem
-        ? `${initialMatchedItem.itemNumber} - ${initialMatchedItem.itemName}`
-        : prefillItemNumber ?? ''
+      : prefillItemNumber ?? ''
   );
-  const [showManualNewItem, setShowManualNewItem] = useState(
-    Boolean(!existingTx && !initialMatchedItem && prefillItemNumber)
-  );
-  const [manualFieldName, setManualFieldName] = useState(fields[0]?.name ?? 'Medco Fariz');
-  const [manualItemNumber, setManualItemNumber] = useState(prefillItemNumber ?? '');
-  const [manualItemName, setManualItemName] = useState('');
-  const [manualInitialStock, setManualInitialStock] = useState('0');
-  const [manualUnitPrice, setManualUnitPrice] = useState('0');
-
+  const [onlyActiveField, setOnlyActiveField] = useState(true);
   const [quantity, setQuantity] = useState(existingTx ? String(existingTx.quantity) : '1');
   const [unitPriceOverride, setUnitPriceOverride] = useState(
     existingTx
@@ -764,20 +830,76 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
         ? String(initialMatchedItem.unitPrice)
         : ''
   );
-  // OUT uses destinations dropdown (MP 7117, etc.); IN uses completely independent source input
-  const [destination, setDestination] = useState(
-    txType === 'OUT'
-      ? existingTx?.destination ?? destinations[0]?.name ?? 'MP 7117'
-      : existingTx?.destination ?? 'Warehouse Pusat'
-  );
-  const [showQuickAddDest, setShowQuickAddDest] = useState(false);
-  const [quickDestName, setQuickDestName] = useState('');
-  const [picName, setPicName] = useState(existingTx?.picName ?? defaultPicName);
-  const [txDate, setTxDate] = useState(existingTx?.txDate ?? formatIndonesianDate(new Date()));
-  const [notes, setNotes] = useState(existingTx?.notes ?? '');
-  const [showScanner, setShowScanner] = useState(false);
+
+  // Batch multi-item state (used when creating IN / OUT)
+  const [batchLines, setBatchLines] = useState<BatchLineDraft[]>(() => {
+    if (existingTx) return [];
+    if (initialMatchedItem) {
+      return [
+        {
+          lineKey: `line_${initialMatchedItem.id}`,
+          itemId: initialMatchedItem.id,
+          itemNumber: initialMatchedItem.itemNumber,
+          itemName: initialMatchedItem.itemName,
+          quantity: 1,
+          unit: initialMatchedItem.unit || 'ea',
+          unitPrice: initialMatchedItem.unitPrice,
+          qrCode: initialMatchedItem.qrCode || initialMatchedItem.itemNumber,
+        },
+      ];
+    }
+    if (prefillItemNumber && txType === 'IN') {
+      return [
+        {
+          lineKey: `line_new_${Date.now()}`,
+          itemNumber: prefillItemNumber,
+          itemName: '',
+          quantity: 1,
+          unit: 'ea',
+          unitPrice: 0,
+          qrCode: prefillItemNumber,
+          isNewDraft: true,
+        },
+      ];
+    }
+    return [];
+  });
+
+  const [showScanner, setShowScanner] = useState(Boolean(startScanner && !existingTx));
+  const [scannerFeedback, setScannerFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [voiceItemListening, setVoiceItemListening] = useState(false);
+  const [voiceItemInterim, setVoiceItemInterim] = useState('');
+  const [voiceDestListening, setVoiceDestListening] = useState(false);
+  const [voiceDestInterim, setVoiceDestInterim] = useState('');
+
+  const filteredDestinationOptions = useMemo(() => {
+    const baseNames = Array.from(
+      new Set([
+        ...destinations.map((d) => d.name.trim()).filter(Boolean),
+        ...selectedDestinations,
+      ])
+    );
+    if (!destSearch.trim()) return baseNames;
+    return baseNames.filter((n) => matchesSmartSearch(destSearch, n));
+  }, [destinations, selectedDestinations, destSearch]);
+
+  const toggleDestination = (destName: string) => {
+    setSelectedDestinations((prev) =>
+      prev.includes(destName) ? prev.filter((d) => d !== destName) : [...prev, destName]
+    );
+    setError(null);
+  };
+
+  const summaryByItemId = useMemo(() => {
+    const map = new Map<string, (typeof summaries)[number]>();
+    summaries.forEach((s) => map.set(s.item.id, s));
+    return map;
+  }, [summaries]);
 
   const selectedSummary = useMemo(
     () => summaries.find((s) => s.item.id === selectedItemId) ?? null,
@@ -785,62 +907,208 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
   );
 
   const filteredSummaries = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
-    if (!q) return summaries.slice(0, 12);
-    return summaries
-      .filter(
-        (s) =>
-          s.itemNumber.toLowerCase().includes(q) ||
-          s.itemName.toLowerCase().includes(q) ||
-          s.fieldName.toLowerCase().includes(q) ||
-          (s.item.qrCode || '').toLowerCase().includes(q)
+    const base = onlyActiveField
+      ? summaries.filter(
+          (s) => s.fieldName.trim().toLowerCase() === selectedFieldName.trim().toLowerCase()
+        )
+      : summaries;
+    if (!searchTerm.trim()) return base.slice(0, 20);
+    return base
+      .filter((s) =>
+        matchesSmartSearch(searchTerm, s.itemNumber, s.itemName, s.fieldName, s.item.qrCode || '')
       )
-      .slice(0, 15);
-  }, [summaries, searchTerm]);
+      .slice(0, 25);
+  }, [summaries, searchTerm, onlyActiveField, selectedFieldName]);
 
-  const effectiveUnitPrice = showManualNewItem
-    ? Math.max(0, Number(manualUnitPrice) || 0)
-    : unitPriceOverride !== ''
+  // Edit mode calculations
+  const editUnitPrice =
+    unitPriceOverride !== ''
       ? Math.max(0, Number(unitPriceOverride) || 0)
       : selectedSummary?.unitPrice ?? 0;
+  const editQtyNum = Math.max(0, Number(quantity) || 0);
+  const editAvailableWithoutSelf = useMemo(() => {
+    if (!selectedSummary) return 0;
+    if (!existingTx || existingTx.itemId !== selectedSummary.item.id) {
+      return selectedSummary.sisaStock;
+    }
+    return existingTx.txType === 'OUT'
+      ? selectedSummary.sisaStock + existingTx.quantity
+      : selectedSummary.sisaStock - existingTx.quantity;
+  }, [selectedSummary, existingTx]);
 
-  const qtyNum = Math.max(0, Number(quantity) || 0);
-  const totalHarga = qtyNum * effectiveUnitPrice;
+  const editProjectedSisa =
+    txType === 'IN' ? editAvailableWithoutSelf + editQtyNum : editAvailableWithoutSelf - editQtyNum;
 
-  const projectedSisaStock = selectedSummary
-    ? txType === 'IN'
-      ? selectedSummary.sisaStock + qtyNum
-      : selectedSummary.sisaStock - qtyNum
-    : txType === 'IN'
-      ? (Number(manualInitialStock) || 0) + qtyNum
-      : (Number(manualInitialStock) || 0) - qtyNum;
+  const findSummaryByCode = (rawCode: string) => {
+    const clean = rawCode.trim().toLowerCase();
+    const inSelectedField = summaries.filter(
+      (s) => s.fieldName.trim().toLowerCase() === selectedFieldName.trim().toLowerCase()
+    );
+    const matchIn = (pool: typeof summaries) =>
+      pool.find(
+        (s) =>
+          (s.item.qrCode || '').trim().toLowerCase() === clean ||
+          s.itemNumber.trim().toLowerCase() === clean ||
+          s.itemName.trim().toLowerCase() === clean
+      );
+    return matchIn(inSelectedField) ?? matchIn(summaries) ?? null;
+  };
 
-  const handleSelectItem = (summaryId: string) => {
-    const found = summaries.find((s) => s.item.id === summaryId);
-    if (!found) return;
-    setSelectedItemId(found.item.id);
-    setSearchTerm(`${found.itemNumber} - ${found.itemName}`);
-    setUnitPriceOverride(String(found.unitPrice));
-    setShowManualNewItem(false);
+  const handleAddSummaryToBatch = (summary: (typeof summaries)[number], delta = 1) => {
+    setError(null);
+    setScannerFeedback(null);
+    let blockedMsg: string | null = null;
+
+    setBatchLines((prev) => {
+      const idx = prev.findIndex((l) => l.itemId === summary.item.id);
+      const currentQty = idx >= 0 ? prev[idx].quantity : 0;
+      const nextQty = currentQty + delta;
+
+      if (txType === 'OUT' && summary.sisaStock - nextQty < 0) {
+        blockedMsg = NEGATIVE_STOCK_ERROR_MESSAGE;
+        return prev;
+      }
+
+      if (idx >= 0) {
+        return prev.map((l, i) => (i === idx ? { ...l, quantity: nextQty } : l));
+      }
+
+      return [
+        ...prev,
+        {
+          lineKey: `line_${summary.item.id}_${Date.now()}`,
+          itemId: summary.item.id,
+          itemNumber: summary.itemNumber,
+          itemName: summary.itemName,
+          quantity: Math.max(1, delta),
+          unit: summary.item.unit || 'ea',
+          unitPrice: summary.unitPrice,
+          qrCode: summary.item.qrCode || summary.itemNumber,
+        },
+      ];
+    });
+
+    if (blockedMsg) {
+      setError(blockedMsg);
+      setScannerFeedback({ type: 'err', text: `${summary.itemNumber}: ${blockedMsg}` });
+    } else {
+      setScannerFeedback({
+        type: 'ok',
+        text: `+${delta} ${summary.itemNumber} (${summary.itemName})`,
+      });
+    }
+  };
+
+  const handlePosScanDecoded = (decoded: string) => {
+    const clean = decoded.trim();
+    if (!clean) return;
+
+    if (isEditMode) {
+      setShowScanner(false);
+      const matched = findSummaryByCode(clean);
+      if (matched) {
+        setSelectedItemId(matched.item.id);
+        setSearchTerm(`${matched.itemNumber} - ${matched.itemName}`);
+        setUnitPriceOverride(String(matched.unitPrice));
+        setError(null);
+      } else {
+        setSearchTerm(clean);
+        setError(`Barang dengan kode "${clean}" belum ada di daftar Stock Field ini.`);
+      }
+      return;
+    }
+
+    const matched = findSummaryByCode(clean);
+    if (matched) {
+      // Ensure line stays aligned with batch field; if item belongs to another field on IN, keep or match by itemNumber
+      if (
+        txType === 'OUT' &&
+        matched.fieldName.trim().toLowerCase() !== selectedFieldName.trim().toLowerCase()
+      ) {
+        const msg = `Barang "${matched.itemNumber}" tidak tersedia di Field ${selectedFieldName}. ${NEGATIVE_STOCK_ERROR_MESSAGE}`;
+        setError(msg);
+        setScannerFeedback({ type: 'err', text: msg });
+        return;
+      }
+      handleAddSummaryToBatch(matched, 1);
+      return;
+    }
+
+    if (txType === 'OUT') {
+      setError(NEGATIVE_STOCK_ERROR_MESSAGE);
+      setScannerFeedback({ type: 'err', text: `${clean}: ${NEGATIVE_STOCK_ERROR_MESSAGE}` });
+      return;
+    }
+
+    // IN: add or increment draft row by itemNumber
+    setError(null);
+    setBatchLines((prev) => {
+      const cleanLower = clean.toLowerCase();
+      const idx = prev.findIndex((l) => l.itemNumber.trim().toLowerCase() === cleanLower);
+      if (idx >= 0) {
+        return prev.map((l, i) => (i === idx ? { ...l, quantity: l.quantity + 1 } : l));
+      }
+      return [
+        ...prev,
+        {
+          lineKey: `line_scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          itemNumber: clean,
+          itemName: '',
+          quantity: 1,
+          unit: 'ea',
+          unitPrice: 0,
+          qrCode: clean,
+          isNewDraft: true,
+        },
+      ];
+    });
+    setScannerFeedback({
+      type: 'ok',
+      text: `+1 Barang baru ${clean} (lengkapi Nama Barang di daftar)`,
+    });
+  };
+
+  const handleAddEmptyNewLine = () => {
+    setBatchLines((prev) => [
+      ...prev,
+      {
+        lineKey: `line_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        itemNumber: '',
+        itemName: '',
+        quantity: 1,
+        unit: 'ea',
+        unitPrice: 0,
+        qrCode: '',
+        isNewDraft: true,
+      },
+    ]);
     setError(null);
   };
 
-  const handleQrDecoded = (decoded: string) => {
-    setShowScanner(false);
-    const clean = decoded.trim().toLowerCase();
-    const matched = summaries.find(
-      (s) =>
-        (s.item.qrCode || '').trim().toLowerCase() === clean ||
-        s.itemNumber.trim().toLowerCase() === clean ||
-        s.itemName.trim().toLowerCase() === clean
+  const updateBatchLine = (lineKey: string, patch: Partial<BatchLineDraft>) => {
+    setBatchLines((prev) =>
+      prev.map((l) => (l.lineKey === lineKey ? { ...l, ...patch } : l))
     );
-    if (matched) {
-      handleSelectItem(matched.item.id);
-    } else {
-      setSearchTerm(decoded);
-      setManualItemNumber(decoded);
-      setError(`QR "${decoded}" belum ada di Stock. Silakan isi manual (+), otomatis tersimpan ke Stock.`);
+    setError(null);
+  };
+
+  const stepBatchQty = (lineKey: string, delta: number) => {
+    const target = batchLines.find((l) => l.lineKey === lineKey);
+    if (!target) return;
+    const nextQty = Math.max(1, target.quantity + delta);
+    if (txType === 'OUT' && target.itemId) {
+      const sum = summaryByItemId.get(target.itemId);
+      if (sum && sum.sisaStock - nextQty < 0) {
+        setError(NEGATIVE_STOCK_ERROR_MESSAGE);
+        return;
+      }
     }
+    updateBatchLine(lineKey, { quantity: nextQty });
+  };
+
+  const removeBatchLine = (lineKey: string) => {
+    setBatchLines((prev) => prev.filter((l) => l.lineKey !== lineKey));
+    setError(null);
   };
 
   const handleQuickAddDestination = async () => {
@@ -848,7 +1116,7 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
     if (!clean) return;
     try {
       const created = await onAddDestination({ name: clean, description: '' });
-      setDestination(created.name);
+      setSelectedDestinations((prev) => Array.from(new Set([...prev, created.name])));
       setQuickDestName('');
       setShowQuickAddDest(false);
     } catch (err) {
@@ -856,51 +1124,157 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
     }
   };
 
+  const resolvedDestinationString =
+    txType === 'OUT'
+      ? selectedDestinations.join(', ')
+      : inSource.trim() || 'Warehouse Pusat';
+
+  const hasBatchNegativeStock = useMemo(() => {
+    if (txType !== 'OUT') return false;
+    return batchLines.some((line) => {
+      if (!line.itemId) return true;
+      const sum = summaryByItemId.get(line.itemId);
+      if (!sum) return true;
+      return sum.sisaStock - line.quantity < 0;
+    });
+  }, [txType, batchLines, summaryByItemId]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (qtyNum <= 0) {
-      setError('Jumlah barang harus lebih dari 0.');
+    setError(null);
+
+    if (txType === 'OUT' && selectedDestinations.length === 0) {
+      setError('Pilih minimal 1 Tujuan Pemakaian (MP).');
+      return;
+    }
+
+    const formattedDate = formatDisplayDate(txDateInput);
+
+    if (isEditMode) {
+      if (editQtyNum <= 0) {
+        setError('Jumlah barang harus lebih dari 0.');
+        return;
+      }
+      if (!selectedSummary) {
+        setError('Pilih barang terlebih dahulu.');
+        return;
+      }
+      if (txType === 'OUT' && editProjectedSisa < 0) {
+        setError(NEGATIVE_STOCK_ERROR_MESSAGE);
+        return;
+      }
+
+      setSaving(true);
+      try {
+        const resolvedFieldName = (selectedSummary.fieldName || selectedFieldName).trim();
+        const matchedField = fields.find(
+          (f) => f.name.trim().toLowerCase() === resolvedFieldName.toLowerCase()
+        );
+        await onSave({
+          txType,
+          fieldId: selectedSummary.item.fieldId || matchedField?.id || 'general',
+          fieldName: resolvedFieldName || 'Medco Fariz',
+          itemId: selectedSummary.item.id,
+          itemNumber: selectedSummary.itemNumber,
+          itemName: selectedSummary.itemName,
+          quantity: editQtyNum,
+          unitPrice: editUnitPrice,
+          destination: resolvedDestinationString,
+          picName: picName.trim() || defaultPicName,
+          txDate: formattedDate,
+          notes: notes.trim(),
+        });
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Gagal menyimpan perubahan transaksi.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    // Batch Create Mode
+    if (batchLines.length === 0) {
+      setError('Tambahkan minimal 1 barang (via Daftar Stock, Scan QR/Barcode, atau Barang Baru).');
+      return;
+    }
+
+    for (const line of batchLines) {
+      if (!line.itemNumber.trim() || !line.itemName.trim()) {
+        setError('Lengkapi Nomor Barang dan Nama Barang untuk semua baris yang ditambahkan.');
+        return;
+      }
+      if (line.quantity <= 0) {
+        setError(`Jumlah untuk "${line.itemNumber}" harus lebih dari 0.`);
+        return;
+      }
+    }
+
+    if (hasBatchNegativeStock) {
+      setError(NEGATIVE_STOCK_ERROR_MESSAGE);
       return;
     }
 
     setSaving(true);
-    setError(null);
     try {
-      let targetItem = selectedSummary?.item ?? null;
-      if (showManualNewItem || !targetItem) {
-        if (!manualItemNumber.trim() || !manualItemName.trim()) {
-          throw new Error('Pilih barang dari daftar / scan QR atau lengkapi input manual barang baru.');
-        }
-        const fObj = fields.find((f) => f.name === manualFieldName);
-        targetItem = await onCreateManualItem({
-          fieldId: fObj?.id ?? 'general',
-          fieldName: manualFieldName,
-          itemNumber: manualItemNumber.trim(),
-          itemName: manualItemName.trim(),
-          initialStock: Math.max(0, Number(manualInitialStock) || 0),
-          unitPrice: Math.max(0, Number(manualUnitPrice) || 0),
-          qrCode: manualItemNumber.trim(),
-          unit: 'ea',
+      const matchedField = fields.find(
+        (f) => f.name.trim().toLowerCase() === selectedFieldName.trim().toLowerCase()
+      );
+      if (onSaveBatch) {
+        await onSaveBatch({
+          txType,
+          fieldId: matchedField?.id,
+          fieldName: selectedFieldName,
+          destination: resolvedDestinationString,
+          picName: picName.trim() || defaultPicName,
+          txDate: formattedDate,
+          notes: notes.trim(),
+          lines: batchLines.map((l) => ({
+            itemId: l.itemId,
+            itemNumber: l.itemNumber.trim(),
+            itemName: l.itemName.trim(),
+            quantity: l.quantity,
+            unit: l.unit,
+            unitPrice: l.unitPrice,
+            qrCode: l.qrCode || l.itemNumber.trim(),
+          })),
         });
+      } else {
+        for (const line of batchLines) {
+          let itemId = line.itemId || '';
+          let itemFieldId = matchedField?.id || 'general';
+          let itemFieldName = selectedFieldName;
+          if (!itemId) {
+            const created = await onCreateManualItem({
+              fieldId: itemFieldId,
+              fieldName: itemFieldName,
+              itemNumber: line.itemNumber.trim(),
+              itemName: line.itemName.trim(),
+              initialStock: 0,
+              unitPrice: line.unitPrice,
+              qrCode: line.qrCode || line.itemNumber.trim(),
+              unit: line.unit || 'ea',
+            });
+            itemId = created.id;
+            itemFieldId = created.fieldId;
+            itemFieldName = created.fieldName;
+          }
+          await onSave({
+            txType,
+            fieldId: itemFieldId,
+            fieldName: itemFieldName,
+            itemId,
+            itemNumber: line.itemNumber.trim(),
+            itemName: line.itemName.trim(),
+            quantity: line.quantity,
+            unitPrice: line.unitPrice,
+            destination: resolvedDestinationString,
+            picName: picName.trim() || defaultPicName,
+            txDate: formattedDate,
+            notes: notes.trim(),
+          });
+        }
       }
-
-      await onSave({
-        txType,
-        fieldId: targetItem.fieldId,
-        fieldName: targetItem.fieldName,
-        itemId: targetItem.id,
-        itemNumber: targetItem.itemNumber,
-        itemName: targetItem.itemName,
-        quantity: qtyNum,
-        unitPrice: effectiveUnitPrice,
-        destination:
-          txType === 'OUT'
-            ? destination.trim()
-            : destination.trim() || 'Warehouse Pusat',
-        picName: picName.trim() || defaultPicName,
-        txDate: txDate.trim() || formatIndonesianDate(new Date()),
-        notes: notes.trim(),
-      });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan transaksi.');
@@ -909,15 +1283,18 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
     }
   };
 
+  const totalBatchQty = batchLines.reduce((acc, l) => acc + l.quantity, 0);
+
   return (
     <>
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs">
-        <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
-          <div className="flex items-center justify-between gap-3">
+      <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60 p-0 backdrop-blur-xs sm:items-center sm:p-4">
+        <div className="max-h-[95vh] w-full max-w-3xl overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-4 shadow-2xl sm:rounded-2xl sm:p-5">
+          {/* Header */}
+          <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
             <div>
               <span
                 className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide ${
-                  txType === 'IN' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'
+                  txType === 'IN' ? 'bg-emerald-100 text-emerald-700' : 'bg-[#EEF5FF] text-[#1554B5]'
                 }`}
               >
                 {txType === 'IN' ? 'Barang Masuk (IN)' : 'Barang Keluar / Pemakaian (OUT)'}
@@ -926,248 +1303,102 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
                 {existingTx
                   ? `Edit Transaksi ${txType}`
                   : txType === 'IN'
-                    ? 'Catat Barang Masuk (IN)'
-                    : 'Catat Barang Keluar (OUT)'}
+                    ? 'Input Banyak Barang Masuk (IN) & Scan POS'
+                    : 'Input Banyak Barang Keluar (OUT) & Scan POS'}
               </h3>
+              <p className="text-[11px] text-slate-500">
+                {existingTx
+                  ? 'Perbarui detail transaksi. Tanggal otomatis rapi (8 Nov 2026).'
+                  : 'Scan QR/Barcode beruntun otomatis +1, atau pilih banyak barang lalu klik Simpan Semua.'}
+              </p>
             </div>
-            <button type="button" onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
+            >
               <X className="h-5 w-5" />
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
-            {/* Search & Scan QR */}
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-xs font-bold text-[#162742]">
-                  Cari Nomor Barang / Nama Barang / Scan QR *
+          <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+            {/* Step 1: Metadata (Field, Real Date Calendar Picker, PIC) */}
+            <div className="grid gap-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                  Penempatan / Field *
                 </label>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowScanner(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1554B5] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#124596]"
-                  >
-                    <QrCode className="h-3.5 w-3.5" />
-                    <span>Scan QR Code</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowManualNewItem(!showManualNewItem);
-                      if (!showManualNewItem) setSelectedItemId('');
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>{showManualNewItem ? 'Pilih dari Stock' : 'Input Manual Barang Baru'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {!showManualNewItem ? (
-                <div className="mt-2.5 space-y-2">
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-                    <input
-                      type="text"
-                      value={searchTerm}
-                      onChange={(e) => {
-                        setSearchTerm(e.target.value);
-                        if (selectedItemId) setSelectedItemId('');
-                      }}
-                      placeholder="Ketik Nomor Barang atau Nama Barang..."
-                      className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs font-semibold text-[#162742] outline-none focus:border-[#1554B5]"
-                    />
-                  </div>
-
-                  <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
-                    {filteredSummaries.length === 0 ? (
-                      <div className="p-3 text-center text-xs text-slate-500">
-                        Barang tidak ditemukan. Klik <strong>+ Input Manual Barang Baru</strong> untuk menambah &amp; menyimpan otomatis ke Stock.
-                      </div>
-                    ) : (
-                      filteredSummaries.map((s) => {
-                        const isSelected = s.item.id === selectedItemId;
-                        return (
-                          <button
-                            key={s.item.id}
-                            type="button"
-                            onClick={() => handleSelectItem(s.item.id)}
-                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition ${
-                              isSelected ? 'bg-[#EEF5FF]' : 'hover:bg-slate-50'
-                            }`}
-                          >
-                            <div>
-                              <div className="font-bold text-[#162742]">
-                                <span className="font-mono text-[#1554B5]">{s.itemNumber}</span> — {s.itemName}
-                              </div>
-                              <div className="text-[11px] text-slate-500">
-                                {s.fieldName} • Harga: {formatRupiah(s.unitPrice)}
-                              </div>
-                            </div>
-                            <div className="text-right">
-                              <span
-                                className={`inline-block rounded-md px-2 py-0.5 text-[11px] font-extrabold ${
-                                  s.sisaStock > 0
-                                    ? 'bg-emerald-50 text-emerald-700'
-                                    : 'bg-red-50 text-red-700'
-                                }`}
-                              >
-                                Sisa: {s.sisaStock}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-3 space-y-2.5 rounded-xl border border-blue-200 bg-blue-50/50 p-3">
-                  <div className="text-[11px] font-bold text-[#1554B5]">
-                    Barang baru otomatis tersimpan di halaman Inventory → Stock
-                  </div>
-                  <div className="grid gap-2.5 sm:grid-cols-3">
-                    <select
-                      value={manualFieldName}
-                      onChange={(e) => setManualFieldName(e.target.value)}
-                      className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-[#162742]"
-                    >
-                      {fields.map((f) => (
-                        <option key={f.id} value={f.name}>
-                          {f.name}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={manualItemNumber}
-                      onChange={(e) => setManualItemNumber(e.target.value)}
-                      placeholder="Nomor Barang *"
-                      className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs font-semibold text-[#162742]"
-                    />
-                    <input
-                      type="text"
-                      value={manualItemName}
-                      onChange={(e) => setManualItemName(e.target.value)}
-                      placeholder="Nama Barang *"
-                      className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-[#162742]"
-                    />
-                  </div>
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-600">Stock Awal</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={manualInitialStock}
-                        onChange={(e) => setManualInitialStock(e.target.value)}
-                        className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-[#162742]"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-600">Harga per Unit (Rp)</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={manualUnitPrice}
-                        onChange={(e) => setManualUnitPrice(e.target.value)}
-                        className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-[#162742]"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Live Stock & Formula Card */}
-            {selectedSummary && (
-              <div className="grid grid-cols-2 gap-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] p-3 text-xs sm:grid-cols-5">
-                <div>
-                  <div className="text-[10px] font-bold uppercase text-slate-500">Stock Awal</div>
-                  <div className="text-sm font-extrabold text-[#162742]">{selectedSummary.stockAwal}</div>
-                </div>
-                <div>
-                  <div className="text-[10px] font-bold uppercase text-emerald-700">Total In (+)</div>
-                  <div className="text-sm font-extrabold text-emerald-700">{selectedSummary.totalIn}</div>
-                </div>
-                <div>
-                  <div className="text-[10px] font-bold uppercase text-amber-700">Total Out (-)</div>
-                  <div className="text-sm font-extrabold text-amber-700">{selectedSummary.totalOut}</div>
-                </div>
-                <div>
-                  <div className="text-[10px] font-bold uppercase text-[#1554B5]">Sisa Saat Ini</div>
-                  <div className="text-sm font-extrabold text-[#1554B5]">{selectedSummary.sisaStock}</div>
-                </div>
-                <div>
-                  <div className="text-[10px] font-bold uppercase text-slate-600">Setelah Input</div>
-                  <div
-                    className={`text-sm font-extrabold ${
-                      projectedSisaStock < 0 ? 'text-red-600' : 'text-emerald-700'
-                    }`}
-                  >
-                    {projectedSisaStock}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {projectedSisaStock < 0 && (
-              <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>Perhatian: Jumlah keluar melebihi sisa stock saat ini (Sisa menjadi {projectedSisaStock}).</span>
-              </div>
-            )}
-
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">Jumlah *</label>
-                <input
-                  type="number"
-                  min={1}
-                  step="any"
-                  value={quantity}
-                  onChange={(e) => setQuantity(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold text-[#162742] outline-none focus:border-[#1554B5]"
-                  required
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">Harga per Unit (Otomatis)</label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={effectiveUnitPrice}
+                <select
+                  value={selectedFieldName}
+                  disabled={isEditMode}
                   onChange={(e) => {
-                    if (showManualNewItem) setManualUnitPrice(e.target.value);
-                    else setUnitPriceOverride(e.target.value);
+                    setSelectedFieldName(e.target.value);
+                    setError(null);
                   }}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-bold text-[#162742] outline-none focus:border-[#1554B5]"
-                />
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-[#162742] outline-none focus:border-[#1554B5] disabled:bg-slate-100"
+                >
+                  {fields.map((f) => (
+                    <option key={f.id} value={f.name}>
+                      {f.name}
+                    </option>
+                  ))}
+                  {selectedFieldName &&
+                    !fields.some((f) => f.name.toLowerCase() === selectedFieldName.toLowerCase()) && (
+                      <option value={selectedFieldName}>{selectedFieldName}</option>
+                    )}
+                </select>
               </div>
+
               <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">Harga Total</label>
-                <div className="flex h-[38px] items-center rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-sm font-extrabold text-emerald-700">
-                  {formatRupiah(totalHarga)}
+                <label className="mb-1 flex items-center justify-between text-[11px] font-bold text-slate-700">
+                  <span>Tanggal *</span>
+                  <span className="rounded bg-[#EEF5FF] px-1.5 py-0.5 text-[10px] font-extrabold text-[#1554B5]">
+                    {formatDisplayDate(txDateInput)}
+                  </span>
+                </label>
+                <div className="relative">
+                  <Calendar className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#1554B5]" />
+                  <input
+                    type="date"
+                    value={txDateInput}
+                    onChange={(e) => setTxDateInput(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-8 pr-2.5 text-xs font-bold text-[#162742] outline-none focus:border-[#1554B5]"
+                    required
+                  />
                 </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                  PIC / Petugas
+                </label>
+                <input
+                  type="text"
+                  value={picName}
+                  onChange={(e) => setPicName(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-[#162742] outline-none focus:border-[#1554B5]"
+                />
               </div>
             </div>
 
-            {/* Independent IN Sumber Barang vs OUT Tujuan Pemakaian Dropdown */}
+            {/* Step 2: OUT Multi-Select Searchable MP Destinations OR IN Source */}
             {txType === 'OUT' ? (
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-slate-700">
-                    Tujuan Pemakaian Barang *
-                  </label>
+              <div className="rounded-2xl border border-[#BFD5F8] bg-[#EEF5FF]/50 p-3.5">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label className="text-xs font-extrabold text-[#162742]">
+                      Tujuan Pemakaian (MP) — Bisa Pilih Lebih Dari Satu *
+                    </label>
+                    <p className="text-[11px] text-slate-500">
+                      Semua barang keluar yang di-scan atau dipilih dalam form ini otomatis memakai tujuan yang sama.
+                    </p>
+                  </div>
                   {canManageDestinations && (
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => setShowQuickAddDest(!showQuickAddDest)}
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-[#1554B5] hover:underline"
+                        className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-[#1554B5] shadow-2xs hover:bg-[#EEF5FF]"
                       >
                         <Plus className="h-3 w-3" />
                         <span>Tambah Tujuan</span>
@@ -1175,29 +1406,117 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
                       <button
                         type="button"
                         onClick={onOpenManageDestinations}
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 hover:underline"
+                        className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-slate-600 shadow-2xs hover:bg-slate-100"
                       >
                         <Edit3 className="h-3 w-3" />
-                        <span>Edit List</span>
+                        <span>Kelola MP</span>
                       </button>
                     </div>
                   )}
                 </div>
 
-                <select
-                  value={destination}
-                  onChange={(e) => setDestination(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-[#162742] outline-none focus:border-[#1554B5]"
-                >
-                  {destinations.map((d) => (
-                    <option key={d.id} value={d.name}>
-                      {d.name}
-                    </option>
-                  ))}
-                  {destination && !destinations.some((d) => d.name === destination) && (
-                    <option value={destination}>{destination}</option>
+                {/* Selected MP summary */}
+                {selectedDestinations.length > 0 && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-extrabold uppercase text-[#1554B5]">
+                      Dipilih ({selectedDestinations.length}):
+                    </span>
+                    {selectedDestinations.map((dest) => (
+                      <button
+                        key={dest}
+                        type="button"
+                        onClick={() => toggleDestination(dest)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#1554B5] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#124596]"
+                        title="Klik untuk batal memilih"
+                      >
+                        <span>{dest}</span>
+                        <X className="h-3 w-3" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="relative mb-2">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={voiceDestListening && voiceDestInterim ? voiceDestInterim : destSearch}
+                    onChange={(e) => setDestSearch(e.target.value)}
+                    placeholder="Cari nama MP / tujuan pemakaian (atau pakai suara)..."
+                    className={`w-full rounded-xl border py-2 pl-8 text-xs font-semibold text-[#162742] outline-none ${
+                      destSearch && !voiceDestListening ? 'pr-16' : 'pr-10'
+                    } ${
+                      voiceDestListening
+                        ? 'border-red-300 bg-red-50/40 focus:border-red-400'
+                        : 'border-slate-200 bg-white focus:border-[#1554B5]'
+                    }`}
+                  />
+                  <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+                    {destSearch && !voiceDestListening && (
+                      <button
+                        type="button"
+                        onClick={() => setDestSearch('')}
+                        className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        title="Bersihkan pencarian MP"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <VoiceSearchButton
+                      variant="inline"
+                      compact
+                      prompt="Ucapkan nama MP atau tujuan pemakaian..."
+                      title="Cari tujuan MP pakai suara"
+                      onListeningChange={(active, interim) => {
+                        setVoiceDestListening(active);
+                        setVoiceDestInterim(interim);
+                      }}
+                      onError={(msg) => setError(msg)}
+                      onTranscript={(transcript) => {
+                        const parsed = parseVoiceInventoryInstruction(transcript, {
+                          allowTabAndFieldRouting: false,
+                        });
+                        const cleanDest = parsed.action === 'CLEAR' ? '' : parsed.searchQuery || transcript.trim();
+                        setDestSearch(cleanDest);
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid max-h-32 grid-cols-2 gap-1.5 overflow-y-auto rounded-xl border border-[#BFD5F8] bg-white p-2 sm:grid-cols-3">
+                  {filteredDestinationOptions.length === 0 ? (
+                    <div className="col-span-full py-2 text-center text-[11px] text-slate-500">
+                      Tujuan tidak ditemukan.
+                    </div>
+                  ) : (
+                    filteredDestinationOptions.map((dest) => {
+                      const checked = selectedDestinations.includes(dest);
+                      return (
+                        <button
+                          key={dest}
+                          type="button"
+                          onClick={() => toggleDestination(dest)}
+                          className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs font-bold transition ${
+                            checked
+                              ? 'border-[#1554B5] bg-[#EEF5FF] text-[#1554B5]'
+                              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                              checked
+                                ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                                : 'border-slate-300 bg-white'
+                            }`}
+                          >
+                            {checked && <Check className="h-3 w-3" />}
+                          </span>
+                          <span className="min-w-0 break-words leading-tight">{dest}</span>
+                        </button>
+                      );
+                    })
                   )}
-                </select>
+                </div>
 
                 {showQuickAddDest && (
                   <div className="mt-2 flex gap-2">
@@ -1206,7 +1525,7 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
                       value={quickDestName}
                       onChange={(e) => setQuickDestName(e.target.value)}
                       placeholder="Contoh: MP 7120"
-                      className="flex-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-[#162742]"
+                      className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#162742]"
                     />
                     <button
                       type="button"
@@ -1220,27 +1539,27 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
                 )}
               </div>
             ) : (
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Sumber Barang Masuk (Independen — tidak terhubung ke Tujuan Out)
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-3.5">
+                <label className="mb-1 block text-xs font-extrabold text-[#162742]">
+                  Sumber Barang Masuk
                 </label>
                 <input
                   type="text"
-                  value={destination}
-                  onChange={(e) => setDestination(e.target.value)}
+                  value={inSource}
+                  onChange={(e) => setInSource(e.target.value)}
                   placeholder="Contoh: Warehouse Pusat / Vendor / No. PO / Transfer"
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-[#162742] outline-none focus:border-[#1554B5]"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-[#162742] outline-none focus:border-[#1554B5]"
                 />
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                <div className="mt-2 flex flex-wrap gap-1.5">
                   {IN_SOURCE_PRESETS.map((preset) => (
                     <button
                       key={preset}
                       type="button"
-                      onClick={() => setDestination(preset)}
+                      onClick={() => setInSource(preset)}
                       className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
-                        destination === preset
-                          ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
-                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                        inSource === preset
+                          ? 'border-emerald-600 bg-emerald-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
                       }`}
                     >
                       {preset}
@@ -1250,45 +1569,480 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
               </div>
             )}
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">PIC / Petugas</label>
-                <input
-                  type="text"
-                  value={picName}
-                  onChange={(e) => setPicName(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-[#162742]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">Tanggal</label>
-                <input
-                  type="text"
-                  value={txDate}
-                  onChange={(e) => setTxDate(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-[#162742]"
-                />
-              </div>
-            </div>
+            {/* EDIT MODE: Single item selector & qty */}
+            {isEditMode ? (
+              <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#162742]">Barang Transaksi</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowScanner(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1554B5] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-[#124596]"
+                  >
+                    <QrCode className="h-3.5 w-3.5" />
+                    <span>Scan QR Code</span>
+                  </button>
+                </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">Catatan (Opsional)</label>
-              <input
-                type="text"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Keterangan tambahan..."
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-[#162742]"
-              />
-            </div>
+                {selectedSummary && (
+                  <div className="rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] p-3 text-xs">
+                    <div className="font-extrabold text-[#162742]">
+                      <span className="font-mono text-[#1554B5]">{selectedSummary.itemNumber}</span> —{' '}
+                      {selectedSummary.itemName}
+                    </div>
+                    <div className="mt-2 grid grid-cols-3 gap-2 text-center">
+                      <div className="rounded-lg bg-white p-1.5">
+                        <div className="text-[10px] font-bold text-slate-500">Sisa Sebelumnya</div>
+                        <div className="text-sm font-extrabold text-[#1554B5]">
+                          {editAvailableWithoutSelf}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white p-1.5">
+                        <div className="text-[10px] font-bold text-slate-500">Qty Edit</div>
+                        <div className="text-sm font-extrabold text-[#162742]">{editQtyNum}</div>
+                      </div>
+                      <div className="rounded-lg bg-white p-1.5">
+                        <div className="text-[10px] font-bold text-slate-500">Sisa Setelah</div>
+                        <div
+                          className={`text-sm font-extrabold ${
+                            editProjectedSisa < 0 ? 'text-red-600' : 'text-emerald-700'
+                          }`}
+                        >
+                          {editProjectedSisa}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
-            {error && (
-              <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-                {error}
+                {txType === 'OUT' && editProjectedSisa < 0 && (
+                  <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>{NEGATIVE_STOCK_ERROR_MESSAGE}</span>
+                  </div>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-bold text-slate-700">Jumlah *</label>
+                    <input
+                      type="number"
+                      min={1}
+                      step="any"
+                      value={quantity}
+                      onChange={(e) => setQuantity(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-extrabold text-[#162742] outline-none focus:border-[#1554B5]"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-bold text-slate-700">Catatan</label>
+                    <input
+                      type="text"
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Keterangan tambahan..."
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-[#162742]"
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* CREATE MODE: POS Scanner + Multi-Item Search Picker + Editable Batch Queue */
+              <>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-extrabold text-[#162742]">
+                        Tambah Barang ke Daftar {txType === 'IN' ? 'Masuk' : 'Keluar'}
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Bisa klik beberapa barang (E-0-00-01, E-002, dll) atau Scan POS berturut-turut (+1 ea).
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowScanner(true)}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#1554B5] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-[#124596]"
+                      >
+                        <QrCode className="h-4 w-4" />
+                        <span>Scan QR / Barcode POS (+1)</span>
+                      </button>
+                      {txType === 'IN' && (
+                        <button
+                          type="button"
+                          onClick={handleAddEmptyNewLine}
+                          className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-extrabold text-emerald-700 hover:bg-emerald-100"
+                        >
+                          <Plus className="h-4 w-4" />
+                          <span>Barang Baru</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {scannerFeedback && (
+                    <div
+                      className={`mt-2.5 flex items-center justify-between rounded-xl border px-3 py-2 text-xs font-bold ${
+                        scannerFeedback.type === 'err'
+                          ? 'border-red-200 bg-red-50 text-red-700'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      <span>{scannerFeedback.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => setScannerFeedback(null)}
+                        className="ml-2 rounded p-0.5 hover:bg-black/5"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <div className="relative min-w-0 flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="text"
+                        value={voiceItemListening && voiceItemInterim ? voiceItemInterim : searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        placeholder="Cari nomor/nama barang atau ucapkan suara..."
+                        className={`min-h-[38px] w-full rounded-xl border py-2 pl-9 text-xs font-semibold text-[#162742] outline-none ${
+                          searchTerm && !voiceItemListening ? 'pr-24 sm:pr-28' : 'pr-16 sm:pr-20'
+                        } ${
+                          voiceItemListening
+                            ? 'border-red-300 bg-red-50/40 focus:border-red-400'
+                            : 'border-slate-200 bg-white focus:border-[#1554B5]'
+                        }`}
+                      />
+                      <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+                        {searchTerm && !voiceItemListening && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchTerm('')}
+                            title="Bersihkan pencarian barang"
+                            className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <VoiceSearchButton
+                          variant="inline"
+                          prompt="Ucapkan nama barang, nomor barang, atau katakan 'tambahkan ...'"
+                          title="Cari atau tambahkan barang dengan suara"
+                          onListeningChange={(active, interim) => {
+                            setVoiceItemListening(active);
+                            setVoiceItemInterim(interim);
+                          }}
+                          onError={(msg) => setScannerFeedback({ type: 'err', text: msg })}
+                          onTranscript={(transcript) => {
+                            const parsed = parseVoiceInventoryInstruction(transcript, {
+                              availableFields: fields.map((f) => f.name),
+                              allowTabAndFieldRouting: false,
+                            });
+                            if (parsed.action === 'CLEAR') {
+                              setSearchTerm('');
+                              setScannerFeedback({ type: 'ok', text: 'Pencarian barang dibersihkan.' });
+                              return;
+                            }
+                            const query = (parsed.searchQuery || transcript).trim();
+                            setSearchTerm(query);
+
+                            if (parsed.action === 'ADD_ITEM' && query) {
+                              const pool = onlyActiveField
+                                ? summaries.filter(
+                                    (s) =>
+                                      s.fieldName.trim().toLowerCase() ===
+                                      selectedFieldName.trim().toLowerCase()
+                                  )
+                                : summaries;
+                              const matches = pool.filter((s) =>
+                                matchesSmartSearch(
+                                  query,
+                                  s.itemNumber,
+                                  s.itemName,
+                                  s.fieldName,
+                                  s.item.qrCode || ''
+                                )
+                              );
+                              const exactCodeMatch = findSummaryByCode(query);
+                              const targetSummary =
+                                exactCodeMatch &&
+                                (!onlyActiveField ||
+                                  exactCodeMatch.fieldName.trim().toLowerCase() ===
+                                    selectedFieldName.trim().toLowerCase())
+                                  ? exactCodeMatch
+                                  : matches.length === 1
+                                    ? matches[0]
+                                    : null;
+
+                              if (targetSummary) {
+                                handleAddSummaryToBatch(targetSummary, 1);
+                                return;
+                              }
+                              setScannerFeedback({
+                                type: 'ok',
+                                text:
+                                  matches.length > 1
+                                    ? `Ditemukan ${matches.length} barang untuk "${query}" — silakan pilih dari daftar di bawah.`
+                                    : `Tidak ditemukan barang "${query}" di daftar stok.`,
+                              });
+                              return;
+                            }
+
+                            setScannerFeedback({
+                              type: 'ok',
+                              text: `Pencarian suara: "${query}"`,
+                            });
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setOnlyActiveField((prev) => !prev)}
+                      className={`rounded-xl border px-3 py-2 text-[11px] font-bold transition ${
+                        onlyActiveField
+                          ? 'border-[#1554B5] bg-[#EEF5FF] text-[#1554B5]'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {onlyActiveField ? `Field: ${selectedFieldName}` : 'Semua Field'}
+                    </button>
+                  </div>
+
+                  <div className="mt-2 max-h-56 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200 bg-white">
+                    {filteredSummaries.length === 0 ? (
+                      <div className="p-3 text-center text-xs text-slate-500">
+                        Barang tidak ditemukan di daftar Stock.
+                        {txType === 'IN' && (
+                          <>
+                            {' '}
+                            Klik <strong>+ Barang Baru</strong> untuk mendaftarkan barang baru.
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      filteredSummaries.map((s) => {
+                        const existingLine = batchLines.find((l) => l.itemId === s.item.id);
+                        const depleted = txType === 'OUT' && s.sisaStock <= 0;
+                        return (
+                          <button
+                            key={s.item.id}
+                            type="button"
+                            onClick={() => handleAddSummaryToBatch(s, 1)}
+                            className={`flex w-full flex-col gap-1.5 px-3 py-2.5 text-left text-xs transition ${
+                              existingLine
+                                ? 'bg-[#EEF5FF]'
+                                : depleted
+                                  ? 'bg-red-50/40 hover:bg-red-50'
+                                  : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded bg-[#EAF2FF] px-1.5 py-0.5 font-mono text-[11px] font-extrabold text-[#1554B5]">
+                                  {s.itemNumber}
+                                </span>
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                                  {s.fieldName}
+                                </span>
+                              </div>
+                              <span
+                                className={`rounded-md px-2 py-0.5 text-[11px] font-extrabold ${
+                                  s.sisaStock > 0
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : 'bg-red-50 text-red-700'
+                                }`}
+                              >
+                                Sisa: {s.sisaStock} {s.item.unit || 'ea'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-end justify-between gap-2.5">
+                              <div className="min-w-0 flex-1 whitespace-normal break-words text-[13px] font-bold leading-snug text-[#162742]">
+                                {s.itemName}
+                              </div>
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#1554B5] px-2.5 py-1.5 text-[11px] font-bold text-white">
+                                <Plus className="h-3 w-3" />
+                                <span>{existingLine ? `+1 (${existingLine.quantity})` : 'Tambah'}</span>
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Batch Cart Queue */}
+                <div className="rounded-2xl border border-[#BFD5F8] bg-white p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                    <div className="text-xs font-extrabold text-[#162742]">
+                      Daftar Barang Akan Disimpan ({batchLines.length} item • Total {totalBatchQty} unit)
+                    </div>
+                    {batchLines.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setBatchLines([])}
+                        className="text-[11px] font-bold text-red-600 hover:underline"
+                      >
+                        Kosongkan Daftar
+                      </button>
+                    )}
+                  </div>
+
+                  {batchLines.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      Belum ada barang di daftar. Pilih barang di atas atau tekan{' '}
+                      <strong>Scan QR / Barcode POS (+1)</strong>.
+                    </div>
+                  ) : (
+                    <div className="mt-2.5 space-y-2">
+                      {batchLines.map((line, idx) => {
+                        const sum = line.itemId ? summaryByItemId.get(line.itemId) : undefined;
+                        const sisaAfter = sum
+                          ? txType === 'OUT'
+                            ? sum.sisaStock - line.quantity
+                            : sum.sisaStock + line.quantity
+                          : null;
+                        const isOverStock = txType === 'OUT' && (sisaAfter === null || sisaAfter < 0);
+
+                        return (
+                          <div
+                            key={line.lineKey}
+                            className={`rounded-xl border p-2.5 ${
+                              isOverStock
+                                ? 'border-red-300 bg-red-50/70'
+                                : 'border-slate-200 bg-slate-50/60'
+                            }`}
+                          >
+                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                              <div className="min-w-0 flex-1">
+                                {line.isNewDraft ? (
+                                  <div className="grid gap-1.5 sm:grid-cols-2">
+                                    <input
+                                      type="text"
+                                      value={line.itemNumber}
+                                      onChange={(e) =>
+                                        updateBatchLine(line.lineKey, {
+                                          itemNumber: e.target.value,
+                                          qrCode: e.target.value,
+                                        })
+                                      }
+                                      placeholder="Nomor Barang (cth: E-0-00-01) *"
+                                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-bold text-[#162742]"
+                                      required
+                                    />
+                                    <input
+                                      type="text"
+                                      value={line.itemName}
+                                      onChange={(e) =>
+                                        updateBatchLine(line.lineKey, { itemName: e.target.value })
+                                      }
+                                      placeholder="Nama Barang *"
+                                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#162742]"
+                                      required
+                                    />
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <div className="whitespace-normal break-words text-[13px] font-extrabold leading-snug text-[#162742]">
+                                      <span className="mr-1 text-slate-400">#{idx + 1}</span>
+                                      <span className="font-mono text-[#1554B5]">
+                                        {line.itemNumber}
+                                      </span>{' '}
+                                      — {line.itemName}
+                                    </div>
+                                    {sum && (
+                                      <div className="mt-0.5 text-[11px] font-semibold text-slate-500">
+                                        Stok sekarang: <strong>{sum.sisaStock}</strong> • Setelah input:{' '}
+                                        <strong
+                                          className={
+                                            sisaAfter !== null && sisaAfter < 0
+                                              ? 'text-red-600'
+                                              : 'text-emerald-700'
+                                          }
+                                        >
+                                          {sisaAfter}
+                                        </strong>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Big Mobile-Friendly Stepper */}
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => stepBatchQty(line.lineKey, -1)}
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 active:scale-95"
+                                  aria-label="Kurangi jumlah"
+                                >
+                                  <Minus className="h-4 w-4" />
+                                </button>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  step="any"
+                                  value={line.quantity}
+                                  onChange={(e) => {
+                                    const val = Math.max(1, Number(e.target.value) || 1);
+                                    updateBatchLine(line.lineKey, { quantity: val });
+                                  }}
+                                  className="h-10 w-16 rounded-xl border border-slate-300 bg-white text-center text-sm font-extrabold text-[#162742] outline-none focus:border-[#1554B5]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => stepBatchQty(line.lineKey, 1)}
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#1554B5] bg-[#EEF5FF] text-[#1554B5] hover:bg-[#DDEAFF] active:scale-95"
+                                  aria-label="Tambah jumlah"
+                                >
+                                  <Plus className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeBatchLine(line.lineKey)}
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-red-200 bg-red-50 text-red-600 hover:bg-red-100"
+                                  title="Hapus dari daftar"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Catatan Batch (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Keterangan tambahan (berlaku untuk daftar barang di atas)..."
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-[#162742]"
+                  />
+                </div>
+              </>
+            )}
+
+            {(error || hasBatchNegativeStock) && (
+              <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-700">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{error || NEGATIVE_STOCK_ERROR_MESSAGE}</span>
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-2 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
               {existingTx && canEdit && onDelete ? (
                 <button
                   type="button"
@@ -1316,16 +2070,24 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                  className="rounded-xl border border-slate-200 px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
-                  className="rounded-xl bg-[#1554B5] px-4 py-2 text-xs font-bold text-white hover:bg-[#124596] disabled:opacity-50"
+                  disabled={saving || hasBatchNegativeStock}
+                  className={`min-h-[42px] rounded-xl px-5 py-2.5 text-xs font-extrabold text-white shadow-xs disabled:opacity-50 ${
+                    txType === 'IN'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-[#1554B5] hover:bg-[#124596]'
+                  }`}
                 >
-                  {saving ? 'Menyimpan...' : existingTx ? 'Simpan Perubahan' : 'Simpan Transaksi'}
+                  {saving
+                    ? 'Menyimpan...'
+                    : existingTx
+                      ? 'Simpan Perubahan'
+                      : `Simpan Semua (${batchLines.length} Barang)`}
                 </button>
               </div>
             </div>
@@ -1335,8 +2097,19 @@ export const InventoryTransactionModal: React.FC<InventoryTransactionModalProps>
 
       {showScanner && (
         <QrScannerModal
-          title="Scan QR Code Barang Inventory"
-          onScanSuccess={handleQrDecoded}
+          title={
+            isEditMode
+              ? 'Scan QR Code Barang'
+              : `Scan POS ${txType === 'IN' ? 'Barang Masuk (IN)' : 'Barang Keluar (OUT)'}`
+          }
+          subtitle={
+            isEditMode
+              ? 'Arahkan kamera ke QR / Barcode barang.'
+              : 'Kamera tetap menyala: setiap scan QR/Barcode otomatis menambah +1 ea ke daftar.'
+          }
+          continuousMode={!isEditMode}
+          autoStart
+          onScanSuccess={handlePosScanDecoded}
           onClose={() => setShowScanner(false)}
         />
       )}
@@ -1608,7 +2381,9 @@ export const InventoryCatalogModal: React.FC<InventoryCatalogModalProps> = ({
 const IMPORT_PREVIEW_LIMIT = 10;
 
 interface InventoryImportModalProps {
-  onDownloadTemplate: () => void;
+  availableFields?: string[];
+  restrictedPlacement?: string | null;
+  onDownloadTemplate: (fieldFilters?: string[]) => void;
   onImportRows: (params: {
     rows: ExcelImportStockRow[];
     syncToAllFields: boolean;
@@ -1617,13 +2392,27 @@ interface InventoryImportModalProps {
   onClose: () => void;
 }
 
+function toggleModalFilterValue(list: string[], value: string): string[] {
+  const key = value.trim().toLowerCase();
+  const exists = list.some((item) => item.trim().toLowerCase() === key);
+  return exists ? list.filter((item) => item.trim().toLowerCase() !== key) : [...list, value];
+}
+
 export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
+  availableFields = [],
+  restrictedPlacement = null,
   onDownloadTemplate,
   onImportRows,
   onClose,
 }) => {
   const [fileName, setFileName] = useState('');
   const [parsedRows, setParsedRows] = useState<ExcelImportStockRow[]>([]);
+  const [downloadFieldFilters, setDownloadFieldFilters] = useState<string[]>(() =>
+    restrictedPlacement?.trim() ? [restrictedPlacement.trim()] : []
+  );
+  const [importFieldFilters, setImportFieldFilters] = useState<string[]>(() =>
+    restrictedPlacement?.trim() ? [restrictedPlacement.trim()] : []
+  );
   const [syncToAllFields, setSyncToAllFields] = useState(true);
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<ImportBatchProgress | null>(null);
@@ -1634,9 +2423,20 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
     [parsedRows]
   );
 
+  const effectiveImportFieldFilters = useMemo(
+    () => (restrictedPlacement?.trim() ? [restrictedPlacement.trim()] : importFieldFilters),
+    [restrictedPlacement, importFieldFilters]
+  );
+
+  const filteredParsedRows = useMemo(() => {
+    if (effectiveImportFieldFilters.length === 0) return parsedRows;
+    const allowedSet = new Set(effectiveImportFieldFilters.map((f) => f.trim().toLowerCase()));
+    return parsedRows.filter((r) => allowedSet.has(r.fieldName.trim().toLowerCase()));
+  }, [parsedRows, effectiveImportFieldFilters]);
+
   const previewRows = useMemo(
-    () => parsedRows.slice(0, IMPORT_PREVIEW_LIMIT),
-    [parsedRows]
+    () => filteredParsedRows.slice(0, IMPORT_PREVIEW_LIMIT),
+    [filteredParsedRows]
   );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1645,6 +2445,9 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
     setError(null);
     setProgress(null);
     setFileName(file.name);
+    if (!restrictedPlacement) {
+      setImportFieldFilters(downloadFieldFilters);
+    }
     try {
       const rows = await parseInventoryDatabaseExcel(file);
       if (rows.length === 0) {
@@ -1660,7 +2463,7 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
   };
 
   const handleSubmit = async () => {
-    if (parsedRows.length === 0) return;
+    if (filteredParsedRows.length === 0) return;
     setLoading(true);
     setError(null);
     setProgress({
@@ -1668,11 +2471,11 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
       message: 'Memulai import batch ke Katalog Master & Stok Per Field...',
       percent: 5,
       processed: 0,
-      total: parsedRows.length,
+      total: filteredParsedRows.length,
     });
     try {
       await onImportRows({
-        rows: parsedRows,
+        rows: filteredParsedRows,
         syncToAllFields,
         onProgress: (p) => setProgress(p),
       });
@@ -1695,7 +2498,7 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
             <div>
               <h3 className="text-base font-extrabold text-[#162742]">Import Database Excel Stock</h3>
               <p className="text-xs text-slate-500">
-                Pembaruan Katalog Master &amp; sinkronisasi stok per field dijalankan bertahap (batch) agar ringan.
+                Pilih Penempatan/Field sebelum download atau sebelum konfirmasi import agar tidak semua data terdownload/terimport.
               </p>
             </div>
           </div>
@@ -1710,22 +2513,79 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
         </div>
 
         <div className="mt-4 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] p-3">
-            <div className="text-xs text-[#162742]">
-              <p className="font-bold text-[#1554B5]">Langkah 1: Download Database / Template Excel</p>
-              <p className="text-[11px] text-slate-600">
-                Kolom: Field, Nomor Barang, Nama Barang, Jumlah, Harga Satuan, Total Harga, Satuan, Kode QR
-              </p>
+          <div className="space-y-2.5 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-[#162742]">
+                <p className="font-bold text-[#1554B5]">Langkah 1: Download Database / Template Excel</p>
+                <p className="text-[11px] text-slate-600">
+                  Kolom: Field, Nomor Barang, Nama Barang, Jumlah, Harga Satuan, Total Harga, Satuan, Kode QR
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() =>
+                  onDownloadTemplate(
+                    restrictedPlacement
+                      ? [restrictedPlacement]
+                      : downloadFieldFilters.length > 0
+                        ? downloadFieldFilters
+                        : undefined
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1554B5] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#124596] disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                <span>
+                  Download Database{' '}
+                  {downloadFieldFilters.length > 0 ? `(${downloadFieldFilters.length} Field)` : '(Semua)'}
+                </span>
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={onDownloadTemplate}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1554B5] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#124596] disabled:opacity-50"
-            >
-              <Download className="h-4 w-4" />
-              <span>Download Database (.xlsx)</span>
-            </button>
+
+            {!restrictedPlacement && availableFields.length > 0 && (
+              <div className="rounded-lg border border-[#D5E2F4] bg-white p-2.5">
+                <div className="mb-1.5 flex items-center justify-between text-[11px] font-bold text-[#162742]">
+                  <span className="inline-flex items-center gap-1">
+                    <Filter className="h-3 w-3 text-[#1554B5]" />
+                    Filter Field untuk Download ({downloadFieldFilters.length > 0 ? downloadFieldFilters.join(', ') : 'Semua Field'})
+                  </span>
+                  {downloadFieldFilters.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setDownloadFieldFilters([])}
+                      className="text-[#1554B5] hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {availableFields.map((fName) => {
+                    const active = downloadFieldFilters.some(
+                      (s) => s.trim().toLowerCase() === fName.trim().toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={fName}
+                        type="button"
+                        onClick={() =>
+                          setDownloadFieldFilters((prev) => toggleModalFilterValue(prev, fName))
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                          active
+                            ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                            : 'border-slate-200 bg-slate-50 text-[#162742] hover:bg-[#EEF5FF]'
+                        }`}
+                      >
+                        {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                        <span>{fName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-center">
@@ -1764,9 +2624,52 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
 
           {parsedRows.length > 0 && (
             <div className="space-y-2">
+              {!restrictedPlacement && uniqueFields.length > 1 && (
+                <div className="rounded-xl border border-[#D5E2F4] bg-[#F8FAFD] p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-bold text-[#162742]">
+                    <span>
+                      Filter Baris yang Akan Di-Import ({effectiveImportFieldFilters.length > 0 ? `${effectiveImportFieldFilters.length} Field dipilih` : 'Semua Field'})
+                    </span>
+                    {importFieldFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setImportFieldFilters([])}
+                        className="text-[#1554B5] hover:underline"
+                      >
+                        Tampilkan Semua
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {uniqueFields.map((fName) => {
+                      const active = importFieldFilters.some(
+                        (s) => s.trim().toLowerCase() === fName.trim().toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={fName}
+                          type="button"
+                          onClick={() =>
+                            setImportFieldFilters((prev) => toggleModalFilterValue(prev, fName))
+                          }
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold ${
+                            active
+                              ? 'border-emerald-600 bg-emerald-600 text-white'
+                              : 'border-slate-200 bg-white text-[#162742] hover:bg-emerald-50'
+                          }`}
+                        >
+                          {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                          <span>{fName}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#162742]">
                 <span>
-                  Preview Ringkas: {previewRows.length} dari {parsedRows.length} baris (dibatasi agar ringan)
+                  Preview Ringkas: {previewRows.length} dari {filteredParsedRows.length} baris siap import (total file: {parsedRows.length})
                 </span>
                 <span className="text-[11px] text-[#1554B5]">
                   {uniqueFields.length} Field: {uniqueFields.slice(0, 4).join(', ')}
@@ -1796,9 +2699,9 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
                     ))}
                   </tbody>
                 </table>
-                {parsedRows.length > IMPORT_PREVIEW_LIMIT && (
+                {filteredParsedRows.length > IMPORT_PREVIEW_LIMIT && (
                   <div className="bg-slate-50 px-3 py-1.5 text-center text-[11px] font-semibold text-slate-500">
-                    ...dan {parsedRows.length - IMPORT_PREVIEW_LIMIT} baris lainnya tetap ikut di-import ke batch
+                    ...dan {filteredParsedRows.length - IMPORT_PREVIEW_LIMIT} baris lainnya tetap ikut di-import ke batch
                   </div>
                 )}
               </div>
@@ -1842,12 +2745,16 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={loading || parsedRows.length === 0}
+              disabled={loading || filteredParsedRows.length === 0}
               onClick={() => void handleSubmit()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
             >
               <Upload className="h-4 w-4" />
-              <span>{loading ? `Mengimport (${progress?.percent ?? 0}%)...` : `Import ${parsedRows.length} Baris ke Stock`}</span>
+              <span>
+                {loading
+                  ? `Mengimport (${progress?.percent ?? 0}%)...`
+                  : `Import ${filteredParsedRows.length} Baris ke Stock`}
+              </span>
             </button>
           </div>
         </div>
@@ -1861,7 +2768,14 @@ export const InventoryImportModal: React.FC<InventoryImportModalProps> = ({
 interface InventoryTransactionImportModalProps {
   txType: 'IN' | 'OUT';
   restrictedPlacement?: string | null;
-  onDownloadTemplate: () => void;
+  availableFields?: string[];
+  availableDestinations?: string[];
+  availablePics?: string[];
+  onDownloadTemplate: (filters?: {
+    fieldFilters?: string[];
+    destinationFilters?: string[];
+    picFilters?: string[];
+  }) => void;
   onImportRows: (params: {
     txType: 'IN' | 'OUT';
     rows: ExcelImportTransactionRow[];
@@ -1878,12 +2792,27 @@ interface InventoryTransactionImportModalProps {
 export const InventoryTransactionImportModal: React.FC<InventoryTransactionImportModalProps> = ({
   txType,
   restrictedPlacement = null,
+  availableFields = [],
+  availableDestinations = [],
+  availablePics = [],
   onDownloadTemplate,
   onImportRows,
   onClose,
 }) => {
   const [fileName, setFileName] = useState('');
   const [parsedRows, setParsedRows] = useState<ExcelImportTransactionRow[]>([]);
+  const [downloadFields, setDownloadFields] = useState<string[]>(() =>
+    restrictedPlacement?.trim() ? [restrictedPlacement.trim()] : []
+  );
+  const [downloadDestinations, setDownloadDestinations] = useState<string[]>([]);
+  const [downloadPics, setDownloadPics] = useState<string[]>([]);
+
+  const [importFields, setImportFields] = useState<string[]>(() =>
+    restrictedPlacement?.trim() ? [restrictedPlacement.trim()] : []
+  );
+  const [importDestinations, setImportDestinations] = useState<string[]>([]);
+  const [importPics, setImportPics] = useState<string[]>([]);
+
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<ImportBatchProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1896,17 +2825,38 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
     () => Array.from(new Set(parsedRows.map((r) => r.fieldName.trim()).filter(Boolean))),
     [parsedRows]
   );
-
-  const previewRows = useMemo(
-    () => parsedRows.slice(0, IMPORT_PREVIEW_LIMIT),
+  const uniqueDests = useMemo(
+    () => Array.from(new Set(parsedRows.map((r) => (r.destination || '').trim()).filter(Boolean))),
+    [parsedRows]
+  );
+  const uniquePics = useMemo(
+    () => Array.from(new Set(parsedRows.map((r) => (r.picName || '').trim()).filter(Boolean))),
     [parsedRows]
   );
 
-  const eligibleRowsCount = useMemo(() => {
-    const restricted = restrictedPlacement?.trim().toLowerCase();
-    if (!restricted) return parsedRows.length;
-    return parsedRows.filter((r) => r.fieldName.trim().toLowerCase() === restricted).length;
-  }, [parsedRows, restrictedPlacement]);
+  const effectiveImportFields = restrictedPlacement?.trim()
+    ? [restrictedPlacement.trim()]
+    : importFields;
+
+  const filteredParsedRows = useMemo(() => {
+    const fieldSet = new Set(effectiveImportFields.map((f) => f.trim().toLowerCase()));
+    const destSet = new Set(importDestinations.map((d) => d.trim().toLowerCase()));
+    const picSet = new Set(importPics.map((p) => p.trim().toLowerCase()));
+
+    return parsedRows.filter((r) => {
+      if (fieldSet.size > 0 && !fieldSet.has(r.fieldName.trim().toLowerCase())) return false;
+      if (destSet.size > 0 && !destSet.has((r.destination || '').trim().toLowerCase())) return false;
+      if (picSet.size > 0 && !picSet.has((r.picName || '').trim().toLowerCase())) return false;
+      return true;
+    });
+  }, [parsedRows, effectiveImportFields, importDestinations, importPics]);
+
+  const previewRows = useMemo(
+    () => filteredParsedRows.slice(0, IMPORT_PREVIEW_LIMIT),
+    [filteredParsedRows]
+  );
+
+  const eligibleRowsCount = filteredParsedRows.length;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1914,6 +2864,11 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
     setError(null);
     setProgress(null);
     setFileName(file.name);
+    if (!restrictedPlacement) {
+      setImportFields(downloadFields);
+    }
+    setImportDestinations(downloadDestinations);
+    setImportPics(downloadPics);
     try {
       const rows = await parseInventoryTransactionsExcel(file, txType);
       if (rows.length === 0) {
@@ -1929,7 +2884,7 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
   };
 
   const handleSubmit = async () => {
-    if (parsedRows.length === 0) return;
+    if (filteredParsedRows.length === 0) return;
     setLoading(true);
     setError(null);
     setProgress({
@@ -1942,7 +2897,7 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
     try {
       await onImportRows({
         txType,
-        rows: parsedRows,
+        rows: filteredParsedRows,
         onProgress: (p) => setProgress(p),
       });
       onClose();
@@ -1970,7 +2925,7 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
                 Import Database Excel {labelMode}
               </h3>
               <p className="text-xs text-slate-500">
-                Download database {labelMode}, isi atau perbarui transaksi di Excel, lalu upload bertahap (batch).
+                Filter Penempatan/Field, {destLabel}, atau PIC sebelum download &amp; sebelum import.
               </p>
             </div>
           </div>
@@ -1986,29 +2941,164 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
 
         <div className="mt-4 space-y-3.5">
           <div
-            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 ${
+            className={`space-y-2.5 rounded-xl border p-3 ${
               isOut ? 'border-amber-200 bg-amber-50/70' : 'border-emerald-200 bg-emerald-50/70'
             }`}
           >
-            <div className="text-xs text-[#162742]">
-              <p className={`font-bold ${isOut ? 'text-amber-800' : 'text-emerald-800'}`}>
-                Langkah 1: Download Database / Template {labelMode}
-              </p>
-              <p className="text-[11px] text-slate-600">
-                Kolom: Field, Nomor Barang, Nama Barang, Jumlah, Satuan, Harga Satuan, Total Harga, {destLabel}, Tanggal, PIC, Ref Laporan, Catatan
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-[#162742]">
+                <p className={`font-bold ${isOut ? 'text-amber-800' : 'text-emerald-800'}`}>
+                  Langkah 1: Download Database / Template {labelMode}
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  Kolom: Field, Nomor Barang, Nama Barang, Jumlah, {destLabel}, Tanggal, PIC, Ref Laporan, Catatan
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() =>
+                  onDownloadTemplate({
+                    fieldFilters: restrictedPlacement
+                      ? [restrictedPlacement]
+                      : downloadFields.length > 0
+                        ? downloadFields
+                        : undefined,
+                    destinationFilters:
+                      downloadDestinations.length > 0 ? downloadDestinations : undefined,
+                    picFilters: downloadPics.length > 0 ? downloadPics : undefined,
+                  })
+                }
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold text-white disabled:opacity-50 ${
+                  isOut ? 'bg-amber-600 hover:bg-amber-700' : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                <Download className="h-4 w-4" />
+                <span>
+                  Download Database{' '}
+                  {downloadFields.length + downloadDestinations.length + downloadPics.length > 0
+                    ? '(Sesuai Filter)'
+                    : '(Semua)'}
+                </span>
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={onDownloadTemplate}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold text-white disabled:opacity-50 ${
-                isOut ? 'bg-amber-600 hover:bg-amber-700' : 'bg-emerald-600 hover:bg-emerald-700'
-              }`}
-            >
-              <Download className="h-4 w-4" />
-              <span>Download Database (.xlsx)</span>
-            </button>
+
+            {(!restrictedPlacement && availableFields.length > 0) ||
+            availableDestinations.length > 0 ||
+            availablePics.length > 0 ? (
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
+                {!restrictedPlacement && availableFields.length > 0 && (
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-bold text-[#162742]">
+                      <span>Filter Field ({downloadFields.length > 0 ? downloadFields.join(', ') : 'Semua'})</span>
+                      {downloadFields.length > 0 && (
+                        <button type="button" onClick={() => setDownloadFields([])} className="text-[#1554B5] hover:underline">
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {availableFields.map((fName) => {
+                        const active = downloadFields.some(
+                          (s) => s.trim().toLowerCase() === fName.trim().toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={fName}
+                            type="button"
+                            onClick={() =>
+                              setDownloadFields((prev) => toggleModalFilterValue(prev, fName))
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                              active
+                                ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                                : 'border-slate-200 bg-slate-50 text-[#162742]'
+                            }`}
+                          >
+                            {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                            <span>{fName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {availableDestinations.length > 0 && (
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-bold text-[#162742]">
+                      <span>Filter {destLabel} ({downloadDestinations.length > 0 ? `${downloadDestinations.length} dipilih` : 'Semua'})</span>
+                      {downloadDestinations.length > 0 && (
+                        <button type="button" onClick={() => setDownloadDestinations([])} className="text-[#1554B5] hover:underline">
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                      {availableDestinations.map((dest) => {
+                        const active = downloadDestinations.some(
+                          (s) => s.trim().toLowerCase() === dest.trim().toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={dest}
+                            type="button"
+                            onClick={() =>
+                              setDownloadDestinations((prev) => toggleModalFilterValue(prev, dest))
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                              active
+                                ? 'border-emerald-600 bg-emerald-600 text-white'
+                                : 'border-slate-200 bg-slate-50 text-[#162742]'
+                            }`}
+                          >
+                            {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                            <span>{dest}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {availablePics.length > 0 && (
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-bold text-[#162742]">
+                      <span>Filter PIC ({downloadPics.length > 0 ? `${downloadPics.length} dipilih` : 'Semua'})</span>
+                      {downloadPics.length > 0 && (
+                        <button type="button" onClick={() => setDownloadPics([])} className="text-[#1554B5] hover:underline">
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                      {availablePics.map((pic) => {
+                        const active = downloadPics.some(
+                          (s) => s.trim().toLowerCase() === pic.trim().toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={pic}
+                            type="button"
+                            onClick={() =>
+                              setDownloadPics((prev) => toggleModalFilterValue(prev, pic))
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                              active
+                                ? 'border-[#0E9F8B] bg-[#0E9F8B] text-white'
+                                : 'border-slate-200 bg-slate-50 text-[#162742]'
+                            }`}
+                          >
+                            {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                            <span>{pic}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
           </div>
 
           {restrictedPlacement && (
@@ -2040,9 +3130,97 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
 
           {parsedRows.length > 0 && (
             <div className="space-y-2">
+              {((!restrictedPlacement && uniqueFields.length > 1) ||
+                uniqueDests.length > 1 ||
+                uniquePics.length > 1) && (
+                <div className="space-y-2 rounded-xl border border-[#D5E2F4] bg-[#F8FAFD] p-2.5">
+                  <div className="text-[11px] font-extrabold text-[#162742]">
+                    Filter Baris yang Akan Di-Import ({eligibleRowsCount} dari {parsedRows.length} baris)
+                  </div>
+                  {!restrictedPlacement && uniqueFields.length > 1 && (
+                    <div className="flex flex-wrap gap-1">
+                      {uniqueFields.map((fName) => {
+                        const active = importFields.some(
+                          (s) => s.trim().toLowerCase() === fName.trim().toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={fName}
+                            type="button"
+                            onClick={() =>
+                              setImportFields((prev) => toggleModalFilterValue(prev, fName))
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                              active
+                                ? 'border-[#1554B5] bg-[#1554B5] text-white'
+                                : 'border-slate-200 bg-white text-[#162742]'
+                            }`}
+                          >
+                            {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                            <span>Field: {fName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {uniqueDests.length > 1 && (
+                    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                      {uniqueDests.map((dName) => {
+                        const active = importDestinations.some(
+                          (s) => s.trim().toLowerCase() === dName.trim().toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={dName}
+                            type="button"
+                            onClick={() =>
+                              setImportDestinations((prev) => toggleModalFilterValue(prev, dName))
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                              active
+                                ? 'border-emerald-600 bg-emerald-600 text-white'
+                                : 'border-slate-200 bg-white text-[#162742]'
+                            }`}
+                          >
+                            {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                            <span>{dName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {uniquePics.length > 1 && (
+                    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                      {uniquePics.map((pName) => {
+                        const active = importPics.some(
+                          (s) => s.trim().toLowerCase() === pName.trim().toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={pName}
+                            type="button"
+                            onClick={() =>
+                              setImportPics((prev) => toggleModalFilterValue(prev, pName))
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                              active
+                                ? 'border-[#0E9F8B] bg-[#0E9F8B] text-white'
+                                : 'border-slate-200 bg-white text-[#162742]'
+                            }`}
+                          >
+                            {active ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3 text-slate-400" />}
+                            <span>PIC: {pName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#162742]">
                 <span>
-                  Preview Ringkas: {previewRows.length} dari {parsedRows.length} baris ({eligibleRowsCount} siap di-import)
+                  Preview Ringkas: {previewRows.length} dari {eligibleRowsCount} baris siap di-import (total file: {parsedRows.length})
                 </span>
                 <span className="text-[11px] text-[#1554B5]">
                   {uniqueFields.length} Field: {uniqueFields.slice(0, 4).join(', ')}
@@ -2059,49 +3237,34 @@ export const InventoryTransactionImportModal: React.FC<InventoryTransactionImpor
                       <th className="px-3 py-2 text-right">Qty</th>
                       <th className="px-3 py-2">{destLabel}</th>
                       <th className="px-3 py-2">Tanggal &amp; PIC</th>
-                      <th className="px-3 py-2 text-right">Harga Satuan</th>
+                      <th className="px-3 py-2">Catatan</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {previewRows.map((r, idx) => {
-                      const outsidePlacement =
-                        Boolean(restrictedPlacement) &&
-                        r.fieldName.trim().toLowerCase() !== restrictedPlacement!.trim().toLowerCase();
-                      return (
-                        <tr
-                          key={`${r.fieldName}_${r.itemNumber}_${idx}`}
-                          className={outsidePlacement ? 'bg-red-50/70 opacity-60' : undefined}
+                    {previewRows.map((r, idx) => (
+                      <tr key={`${r.fieldName}_${r.itemNumber}_${idx}`}>
+                        <td className="px-3 py-1.5 font-bold text-[#1554B5]">{r.fieldName}</td>
+                        <td className="px-3 py-1.5 font-mono font-bold text-[#162742]">{r.itemNumber}</td>
+                        <td className="px-3 py-1.5 text-[#162742]">{r.itemName}</td>
+                        <td
+                          className={`px-3 py-1.5 text-right font-extrabold ${
+                            isOut ? 'text-amber-700' : 'text-emerald-700'
+                          }`}
                         >
-                          <td className="px-3 py-1.5 font-bold text-[#1554B5]">
-                            {r.fieldName}
-                            {outsidePlacement && (
-                              <span className="ml-1 text-[10px] text-red-600">(Dilewati)</span>
-                            )}
-                          </td>
-                          <td className="px-3 py-1.5 font-mono font-bold text-[#162742]">{r.itemNumber}</td>
-                          <td className="px-3 py-1.5 text-[#162742]">{r.itemName}</td>
-                          <td
-                            className={`px-3 py-1.5 text-right font-extrabold ${
-                              isOut ? 'text-amber-700' : 'text-emerald-700'
-                            }`}
-                          >
-                            {isOut ? `-${r.quantity}` : `+${r.quantity}`} {r.unit || 'ea'}
-                          </td>
-                          <td className="px-3 py-1.5 text-slate-700">{r.destination || '-'}</td>
-                          <td className="px-3 py-1.5 text-slate-600">
-                            {r.txDate || 'Hari ini'} {r.picName ? `(${r.picName})` : ''}
-                          </td>
-                          <td className="px-3 py-1.5 text-right font-semibold">
-                            {r.unitPrice > 0 ? formatRupiah(r.unitPrice) : 'Ikut Stock'}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                          {isOut ? `-${r.quantity}` : `+${r.quantity}`}
+                        </td>
+                        <td className="px-3 py-1.5 text-slate-700">{r.destination || '-'}</td>
+                        <td className="px-3 py-1.5 text-slate-600">
+                          {formatDisplayDate(r.txDate)} {r.picName ? `(${r.picName})` : ''}
+                        </td>
+                        <td className="px-3 py-1.5 text-slate-500">{r.notes || '-'}</td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
-                {parsedRows.length > IMPORT_PREVIEW_LIMIT && (
+                {filteredParsedRows.length > IMPORT_PREVIEW_LIMIT && (
                   <div className="bg-slate-50 px-3 py-1.5 text-center text-[11px] font-semibold text-slate-500">
-                    ...dan {parsedRows.length - IMPORT_PREVIEW_LIMIT} baris lainnya tetap ikut di-import ke batch
+                    ...dan {filteredParsedRows.length - IMPORT_PREVIEW_LIMIT} baris lainnya tetap ikut di-import ke batch
                   </div>
                 )}
               </div>

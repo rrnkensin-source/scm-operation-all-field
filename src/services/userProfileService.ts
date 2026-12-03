@@ -1,29 +1,36 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   DailyReportCategory,
   DailyReportStatus,
   EiSeedDefaults,
   formatIndonesianDate,
+  formatWorkPlacementList,
+  parseWorkPlacementList,
   roleForJobTitle,
   RoleMode,
+  sanitizePersonNameOnly,
   WorkOrderCategory,
   WorkOrderStatus,
   WorkPositionStatus,
   type WorkspaceProfile,
 } from '../models/eiModels';
+import { dedupeProfileSheetRows, upsertSingleProfileToSheet } from './googleSheetsClient';
 import {
+  enqueuePendingProfileUpsert,
   ensureSpreadsheetConnected,
   generateRecordId,
+  mutateTab,
   mutateTabs,
   nowIsoString,
   parseBool,
+  runOnSheetWriteChain,
   subscribeTab,
   toSheetRow,
 } from './sheetsStore';
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
 }
@@ -31,17 +38,30 @@ function requireUserId(expectedUserId: string): string {
 export function subscribeUserProfile(
   userId: string,
   onData: (profile: WorkspaceProfile | null) => void,
-  onError: (err: Error) => void
+  onError: (err: Error) => void,
+  userEmail?: string | null
 ): () => void {
+  const cleanEmail = (userEmail || '').trim().toLowerCase();
   try {
-    return subscribeTab('profiles', (rows) => {
-      const row = rows.find((r) => r.userId === userId);
+    return subscribeTab('profiles', (rawRows) => {
+      const rows = dedupeProfileSheetRows(rawRows);
+      const row =
+        (cleanEmail
+          ? rows.find((r) => (r.email || '').trim().toLowerCase() === cleanEmail)
+          : undefined) ||
+        rows.find((r) => {
+          if ((r.userId || '').trim() !== userId) return false;
+          const rowEmail = (r.email || '').trim().toLowerCase();
+          return !cleanEmail || !rowEmail || rowEmail === cleanEmail;
+        });
+
       if (!row) {
         onData(null);
         return;
       }
       onData({
         userId: row.userId || userId,
+        email: (row.email || '').trim().toLowerCase() || cleanEmail || undefined,
         displayName: row.displayName || EiSeedDefaults.SUPERVISOR_NAME,
         jobTitle: row.jobTitle || EiSeedDefaults.DEFAULT_JOB_TITLE,
         region: row.region || EiSeedDefaults.DEFAULT_REGION,
@@ -73,30 +93,8 @@ export async function ensureWorkspaceSeeded(
   await mutateTabs((draft) => {
     const dirty: Array<keyof typeof draft> = [];
 
-    // 1. Ensure current user profile row exists
-    const existingProfile = draft.profiles.find((r) => r.userId === uid);
-    if (!existingProfile) {
-      draft.profiles.push(
-        toSheetRow({
-          userId: uid,
-          displayName: cleanDisplayName,
-          jobTitle: EiSeedDefaults.DEFAULT_JOB_TITLE,
-          region: EiSeedDefaults.DEFAULT_REGION,
-          workPlacement: '',
-          activeRole: RoleMode.SUPERVISOR,
-          activeMemberName: cleanDisplayName,
-          initialized: true,
-          profileCompleted: false,
-          createdAt: now,
-          updatedAt: now,
-        })
-      );
-      dirty.push('profiles');
-    }
-
-    // 2. Seed shared workspace ONLY if team_members and work_orders are still completely empty
+    // Seed shared workspace ONLY if work_orders and briefings are still completely empty
     const hasSeededWorkspace =
-      draft.team_members.length > 0 ||
       draft.work_orders.length > 0 ||
       draft.briefings.length > 0;
 
@@ -106,44 +104,12 @@ export async function ensureWorkspaceSeeded(
 
     const wsId = EiSeedDefaults.SHARED_WORKSPACE_ID;
 
-    const initialTeam: Array<[string, string, string, WorkPositionStatus, string]> = [
-      [EiSeedDefaults.SUPERVISOR_NAME, 'Supervisor EII', 'Lead SCM & Electrical Instrumentation', WorkPositionStatus.KANTOR, '08:00'],
-      [EiSeedDefaults.TEKNISI_1_NAME, 'Teknisi', 'Instrument & Calibration', WorkPositionStatus.WORKSHOP, '08:00'],
-      [EiSeedDefaults.TEKNISI_2_NAME, 'Teknisi', 'Electrical Power & Motor', WorkPositionStatus.WORKSHOP, '08:00'],
-      [EiSeedDefaults.TEKNISI_3_NAME, 'Ass. Teknisi', 'Instrument & Transmitter', WorkPositionStatus.KANTOR, '08:00'],
-      [EiSeedDefaults.TEKNISI_4_NAME, 'Leader Field', 'Electrical Panel & Wiring', WorkPositionStatus.WORKSHOP, '08:00'],
-      [EiSeedDefaults.TEKNISI_5_NAME, 'Teknisi', 'Rotating & PLC Skid', WorkPositionStatus.WORKSHOP, '08:00'],
-      [EiSeedDefaults.TEKNISI_6_NAME, 'Admin Field', 'Pengadaan & Logistik', WorkPositionStatus.KANTOR, '08:00'],
-    ];
-
-    initialTeam.forEach(([name, role, specialty, status, lastTime], idx) => {
-      draft.team_members.push(
-        toSheetRow({
-          id: `member_${idx}`,
-          workspaceId: wsId,
-          userId: uid,
-          name,
-          role,
-          specialty,
-          whatsappNumber: '',
-          workPlacement: '',
-          status,
-          workNote: '',
-          lastTime,
-          sortOrder: idx,
-          createdAt: now,
-          updatedAt: now,
-        })
-      );
-    });
-    dirty.push('team_members');
-
     const dateStr = formatIndonesianDate(new Date());
     const initialWorkOrders: Array<[string, WorkOrderCategory, string, string, string, WorkOrderStatus]> = [
-      ['WO-001', WorkOrderCategory.PM, 'PT-101A (Suction Pressure)', EiSeedDefaults.TEKNISI_1_NAME, 'Cek kalibrasi 4-20mA dan pembersihan impulse line.', WorkOrderStatus.DONE],
-      ['WO-002', WorkOrderCategory.BREAKDOWN, 'MTR-204 (Cooling Fan)', EiSeedDefaults.TEKNISI_2_NAME, 'Thermal overload trip, pengecekan megger insulasi motor & contactor.', WorkOrderStatus.IN_PROGRESS],
-      ['WO-003', WorkOrderCategory.CM, 'PLC-S7-1200 Skid 02', EiSeedDefaults.TEKNISI_5_NAME, 'Penggantian module analog input SM1231 channel 2 rusak.', WorkOrderStatus.OPEN],
-      ['WO-004', WorkOrderCategory.FUNCTION_TEST, 'PSV-301 & Solenoid Valve', EiSeedDefaults.TEKNISI_3_NAME, 'Inspeksi visual dan function test solenoid shutdown valve.', WorkOrderStatus.IN_PROGRESS],
+      ['WO-001', WorkOrderCategory.PM, 'PT-101A (Suction Pressure)', cleanDisplayName, 'Cek kalibrasi 4-20mA dan pembersihan impulse line.', WorkOrderStatus.DONE],
+      ['WO-002', WorkOrderCategory.BREAKDOWN, 'MTR-204 (Cooling Fan)', cleanDisplayName, 'Thermal overload trip, pengecekan megger insulasi motor & contactor.', WorkOrderStatus.IN_PROGRESS],
+      ['WO-003', WorkOrderCategory.CM, 'PLC-S7-1200 Skid 02', cleanDisplayName, 'Penggantian module analog input SM1231 channel 2 rusak.', WorkOrderStatus.OPEN],
+      ['WO-004', WorkOrderCategory.FUNCTION_TEST, 'PSV-301 & Solenoid Valve', cleanDisplayName, 'Inspeksi visual dan function test solenoid shutdown valve.', WorkOrderStatus.IN_PROGRESS],
     ];
     initialWorkOrders.forEach(([woCode, category, equipmentTag, technician, description, status], idx) => {
       draft.work_orders.push(
@@ -281,51 +247,188 @@ export async function completeWorkerProfile(
   workerName: string,
   jobTitle: string,
   region: string = EiSeedDefaults.DEFAULT_REGION,
-  workPlacement: string = EiSeedDefaults.DEFAULT_WORK_PLACEMENT
+  workPlacement: string = EiSeedDefaults.DEFAULT_WORK_PLACEMENT,
+  email: string = ''
 ): Promise<void> {
   const uid = requireUserId(userId);
-  const cleanName = workerName.trim().slice(0, 80);
+  const cleanName =
+    sanitizePersonNameOnly(workerName).trim().slice(0, 80) || workerName.trim().slice(0, 80);
   const cleanJob = (jobTitle || '').trim().slice(0, 80) || EiSeedDefaults.DEFAULT_JOB_TITLE;
   const cleanRegion = (region || '').trim().slice(0, 80) || EiSeedDefaults.DEFAULT_REGION;
-  const cleanPlacement = (workPlacement || '').trim().slice(0, 350);
+  const cleanPlacement = formatWorkPlacementList(parseWorkPlacementList(workPlacement)).slice(0, 4000);
+  const cleanEmail = (email || '').trim().toLowerCase().slice(0, 120);
   if (!cleanName) throw new Error('Nama pekerja wajib diisi.');
   if (!cleanPlacement) throw new Error('Penempatan kerja wajib dipilih.');
 
   const derivedRole = roleForJobTitle(cleanJob);
   const now = nowIsoString();
+  let targetProfileRow: Record<string, unknown> | null = null;
 
-  await mutateTabs((draft) => {
-    const idx = draft.profiles.findIndex((r) => r.userId === uid);
-    if (idx >= 0) {
-      draft.profiles[idx] = {
-        ...draft.profiles[idx],
-        displayName: cleanName,
-        jobTitle: cleanJob,
-        region: cleanRegion,
-        workPlacement: cleanPlacement,
-        activeRole: derivedRole,
-        activeMemberName: cleanName,
-        initialized: 'true',
-        profileCompleted: 'true',
-        updatedAt: now,
-      };
-    } else {
-      draft.profiles.push(
-        toSheetRow({
+  await mutateTab(
+    'profiles',
+    (rows) => {
+      const deduped = dedupeProfileSheetRows(rows);
+      const idxByEmail = cleanEmail
+        ? deduped.findIndex((r) => (r.email || '').trim().toLowerCase() === cleanEmail)
+        : -1;
+      const idxByUid = deduped.findIndex((r) => {
+        if ((r.userId || '').trim() !== uid) return false;
+        const rowEmail = (r.email || '').trim().toLowerCase();
+        return !cleanEmail || !rowEmail || rowEmail === cleanEmail;
+      });
+      const idx = idxByEmail >= 0 ? idxByEmail : idxByUid;
+
+      if (idx >= 0) {
+        const updated = {
+          ...deduped[idx],
           userId: uid,
+          email: cleanEmail || (deduped[idx].email || '').trim().toLowerCase(),
           displayName: cleanName,
           jobTitle: cleanJob,
           region: cleanRegion,
           workPlacement: cleanPlacement,
           activeRole: derivedRole,
           activeMemberName: cleanName,
-          initialized: true,
-          profileCompleted: true,
-          createdAt: now,
+          initialized: 'true',
+          profileCompleted: 'true',
           updatedAt: now,
-        })
-      );
+        };
+        targetProfileRow = updated;
+        return dedupeProfileSheetRows(deduped.map((r, i) => (i === idx ? updated : r)));
+      }
+
+      const created = toSheetRow({
+        userId: uid,
+        email: cleanEmail,
+        displayName: cleanName,
+        jobTitle: cleanJob,
+        region: cleanRegion,
+        workPlacement: cleanPlacement,
+        activeRole: derivedRole,
+        activeMemberName: cleanName,
+        initialized: true,
+        profileCompleted: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      targetProfileRow = created;
+      return dedupeProfileSheetRows([...deduped, created]);
+    },
+    { skipRemoteWrite: true }
+  );
+
+  if (targetProfileRow) {
+    const remoteOk = await runOnSheetWriteChain(() =>
+      upsertSingleProfileToSheet(targetProfileRow!)
+    ).catch(() => false);
+    if (!remoteOk) {
+      enqueuePendingProfileUpsert(targetProfileRow as Record<string, string>);
     }
-    return ['profiles'];
-  });
+  }
+}
+
+export async function syncProfileFromTeamMember(
+  userId: string,
+  params: {
+    email?: string;
+    displayName: string;
+    jobTitle: string;
+    region: string;
+    workPlacement: string;
+  }
+): Promise<void> {
+  const uid = requireUserId(userId);
+  const cleanName =
+    sanitizePersonNameOnly(params.displayName).trim().slice(0, 80) ||
+    params.displayName.trim().slice(0, 80);
+  const cleanEmail = (params.email || '').trim().toLowerCase().slice(0, 120);
+  const cleanJob = (params.jobTitle || '').trim().slice(0, 80) || EiSeedDefaults.DEFAULT_JOB_TITLE;
+  const cleanRegion = (params.region || '').trim().slice(0, 80) || EiSeedDefaults.DEFAULT_REGION;
+  const cleanPlacement = formatWorkPlacementList(parseWorkPlacementList(params.workPlacement)).slice(0, 4000);
+  if (!cleanName || !cleanPlacement) return;
+
+  const derivedRole = roleForJobTitle(cleanJob);
+  const now = nowIsoString();
+  let targetProfileRow: Record<string, unknown> | null = null;
+  let didChange = false;
+
+  await mutateTab(
+    'profiles',
+    (rows) => {
+      const deduped = dedupeProfileSheetRows(rows);
+      const idxByEmail = cleanEmail
+        ? deduped.findIndex((r) => (r.email || '').trim().toLowerCase() === cleanEmail)
+        : -1;
+      const idxByUid = deduped.findIndex((r) => {
+        if ((r.userId || '').trim() !== uid) return false;
+        const rowEmail = (r.email || '').trim().toLowerCase();
+        return !cleanEmail || !rowEmail || rowEmail === cleanEmail;
+      });
+      const idx = idxByEmail >= 0 ? idxByEmail : idxByUid;
+
+      if (idx >= 0) {
+        const cur = deduped[idx];
+        const nextEmail = cleanEmail || (cur.email || '').trim().toLowerCase();
+        const unchanged =
+          (cur.userId || '').trim() === uid &&
+          (cur.email || '').trim().toLowerCase() === nextEmail &&
+          (cur.displayName || '').trim() === cleanName &&
+          (cur.activeMemberName || '').trim() === cleanName &&
+          (cur.jobTitle || '').trim() === cleanJob &&
+          (cur.region || '').trim() === cleanRegion &&
+          formatWorkPlacementList(parseWorkPlacementList(cur.workPlacement)) === cleanPlacement &&
+          parseBool(cur.profileCompleted, false);
+
+        if (unchanged && deduped.length === rows.length) {
+          return rows;
+        }
+
+        didChange = true;
+        const updated = {
+          ...cur,
+          userId: uid,
+          email: nextEmail,
+          displayName: cleanName,
+          jobTitle: cleanJob,
+          region: cleanRegion,
+          workPlacement: cleanPlacement,
+          activeRole: derivedRole,
+          activeMemberName: cleanName,
+          initialized: 'true',
+          profileCompleted: 'true',
+          updatedAt: now,
+        };
+        targetProfileRow = updated;
+        return dedupeProfileSheetRows(deduped.map((r, i) => (i === idx ? updated : r)));
+      }
+
+      didChange = true;
+      const created = toSheetRow({
+        userId: uid,
+        email: cleanEmail,
+        displayName: cleanName,
+        jobTitle: cleanJob,
+        region: cleanRegion,
+        workPlacement: cleanPlacement,
+        activeRole: derivedRole,
+        activeMemberName: cleanName,
+        initialized: true,
+        profileCompleted: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      targetProfileRow = created;
+      return dedupeProfileSheetRows([...deduped, created]);
+    },
+    { skipRemoteWrite: true }
+  );
+
+  if (didChange && targetProfileRow) {
+    const remoteOk = await runOnSheetWriteChain(() =>
+      upsertSingleProfileToSheet(targetProfileRow!)
+    ).catch(() => false);
+    if (!remoteOk) {
+      enqueuePendingProfileUpsert(targetProfileRow as Record<string, string>);
+    }
+  }
 }

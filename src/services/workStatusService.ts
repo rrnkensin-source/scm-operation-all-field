@@ -1,4 +1,4 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   EiSeedDefaults,
   EiSortHelpers,
@@ -8,17 +8,25 @@ import {
   type WorkStatusLog,
 } from '../models/eiModels';
 import {
+  deleteTeamMembersFromSheet,
+  upsertSingleTeamMemberToSheet,
+  type RawSheetRow,
+} from './googleSheetsClient';
+import {
+  enqueuePendingMemberDelete,
+  enqueuePendingTeamMemberUpsert,
   generateRecordId,
+  getTabRows,
   mutateTab,
-  mutateTabs,
   nowIsoString,
+  runOnSheetWriteChain,
   subscribeTab,
   toSheetRow,
 } from './sheetsStore';
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
 }
@@ -67,40 +75,49 @@ export async function submitWorkStatus(
   const timeLabel = formatTimeLabel(new Date());
   const now = nowIsoString();
 
-  await mutateTabs((draft) => {
-    draft.work_status_logs.push(
-      toSheetRow({
-        id: generateRecordId('ws'),
-        workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
-        userId: uid,
-        personName: cleanPerson,
-        workStatus,
-        destinationNote: cleanNote,
-        timeLabel,
-        createdAt: now,
-        updatedAt: now,
-      })
+  await mutateTab('work_status_logs', (rows) => [
+    ...rows,
+    toSheetRow({
+      id: generateRecordId('ws'),
+      workspaceId: EiSeedDefaults.SHARED_WORKSPACE_ID,
+      userId: uid,
+      personName: cleanPerson,
+      workStatus,
+      destinationNote: cleanNote,
+      timeLabel,
+      createdAt: now,
+      updatedAt: now,
+    }),
+  ]);
+
+  if (matchingMemberId) {
+    let updatedMemberRow: RawSheetRow | null = null;
+    await mutateTab(
+      'team_members',
+      (rows) =>
+        rows.map((m) => {
+          if (m.id !== matchingMemberId) return m;
+          updatedMemberRow = {
+            ...m,
+            status: workStatus,
+            workNote: cleanNote,
+            lastTime: timeLabel,
+            updatedAt: now,
+          };
+          return updatedMemberRow;
+        }),
+      { skipRemoteWrite: true }
     );
 
-    const dirty: Array<'work_status_logs' | 'team_members'> = ['work_status_logs'];
-
-    if (matchingMemberId) {
-      draft.team_members = draft.team_members.map((m) =>
-        m.id === matchingMemberId
-          ? {
-              ...m,
-              status: workStatus,
-              workNote: cleanNote,
-              lastTime: timeLabel,
-              updatedAt: now,
-            }
-          : m
-      );
-      dirty.push('team_members');
+    if (updatedMemberRow) {
+      const ok = await runOnSheetWriteChain(() =>
+        upsertSingleTeamMemberToSheet(updatedMemberRow!)
+      ).catch(() => false);
+      if (!ok) {
+        enqueuePendingTeamMemberUpsert(updatedMemberRow);
+      }
     }
-
-    return dirty;
-  });
+  }
 }
 
 export async function deleteWorkStatusLog(userId: string, logId: string): Promise<void> {
@@ -118,16 +135,45 @@ export async function deletePersonPositionsAndMember(
   const logIdSet = new Set(matchingLogIds.filter(Boolean));
   if (!matchingMemberId && logIdSet.size === 0) return;
 
-  await mutateTabs((draft) => {
-    const dirty: Array<'team_members' | 'work_status_logs'> = [];
-    if (matchingMemberId) {
-      draft.team_members = draft.team_members.filter((m) => m.id !== matchingMemberId);
-      dirty.push('team_members');
+  if (logIdSet.size > 0) {
+    await mutateTab('work_status_logs', (rows) => rows.filter((l) => !logIdSet.has(l.id)));
+  }
+
+  if (matchingMemberId) {
+    const existing = getTabRows('team_members').find((r) => r.id === matchingMemberId);
+    const deleteTarget = {
+      id: matchingMemberId,
+      email: (existing?.email || '').trim().toLowerCase(),
+      userId: (existing?.userId || '').trim(),
+      name: existing?.name || '',
+    };
+
+    await mutateTab(
+      'team_members',
+      (rows) => rows.filter((m) => m.id !== matchingMemberId),
+      { skipRemoteWrite: true }
+    );
+    if (deleteTarget.email || deleteTarget.userId) {
+      await mutateTab(
+        'profiles',
+        (rows) =>
+          rows.filter((p) => {
+            const pEmail = (p.email || '').trim().toLowerCase();
+            const pUid = (p.userId || '').trim();
+            return !(
+              (deleteTarget.email && pEmail === deleteTarget.email) ||
+              (deleteTarget.userId && pUid === deleteTarget.userId && !pEmail)
+            );
+          }),
+        { skipRemoteWrite: true }
+      );
     }
-    if (logIdSet.size > 0) {
-      draft.work_status_logs = draft.work_status_logs.filter((l) => !logIdSet.has(l.id));
-      dirty.push('work_status_logs');
+
+    const ok = await runOnSheetWriteChain(() =>
+      deleteTeamMembersFromSheet([deleteTarget])
+    ).catch(() => false);
+    if (!ok) {
+      enqueuePendingMemberDelete(deleteTarget);
     }
-    return dirty;
-  });
+  }
 }

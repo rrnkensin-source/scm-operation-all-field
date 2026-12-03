@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useState, type ChangeEvent } from 'react';
 import { Camera, ImagePlus, Loader2, Trash2, ZoomIn } from 'lucide-react';
 import { EiSeedDefaults } from '../models/eiModels';
 import { uploadPhotoToDrive } from '../services/photoService';
+import { CameraCaptureModal } from './CameraCaptureModal';
 import { CloudPhoto } from './CloudPhoto';
 
 interface PhotoUploaderSectionProps {
@@ -21,15 +22,12 @@ export function PhotoUploaderSection({
   onToast,
   disabled = false,
 }: PhotoUploaderSectionProps) {
-  const galleryInputRef = useRef<HTMLInputElement>(null);
-  const cameraInputRef = useRef<HTMLInputElement>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [showCameraModal, setShowCameraModal] = useState(false);
 
   const remainingSlots = Math.max(0, EiSeedDefaults.MAX_PHOTOS_PER_SECTION - photos.length);
 
-  const handleFilesSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files || []);
-    event.target.value = '';
+  const uploadFiles = async (files: File[]) => {
     if (files.length === 0) return;
 
     if (remainingSlots <= 0) {
@@ -42,21 +40,27 @@ export function PhotoUploaderSection({
     try {
       const uploadedUris: string[] = [];
       for (const file of toProcess) {
-        const driveUri = await uploadPhotoToDrive(file);
-        uploadedUris.push(driveUri);
+        const storedUri = await uploadPhotoToDrive(file);
+        uploadedUris.push(storedUri);
       }
       const next = Array.from(new Set([...photos, ...uploadedUris])).slice(
         0,
         EiSeedDefaults.MAX_PHOTOS_PER_SECTION
       );
       onChange(next);
-      onToast?.(`${uploadedUris.length} foto berhasil dikompres & diunggah ke Google Drive.`);
+      onToast?.(`${uploadedUris.length} foto berhasil dikompres & disimpan.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal mengunggah foto.';
       onToast?.(msg);
     } finally {
       setIsUploading(false);
     }
+  };
+
+  const handleFilesSelected = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    await uploadFiles(files);
   };
 
   const handleRemove = (indexToRemove: number) => {
@@ -70,50 +74,40 @@ export function PhotoUploaderSection({
           <p className="text-xs font-bold text-[#162742]">{title}</p>
           <p className="text-[11px] text-[#526684]">
             Maksimal {EiSeedDefaults.MAX_PHOTOS_PER_SECTION} foto ({photos.length}/
-            {EiSeedDefaults.MAX_PHOTOS_PER_SECTION}) • Simpan di Google Drive
+            {EiSeedDefaults.MAX_PHOTOS_PER_SECTION}) • Tersimpan Offline &amp; Otomatis Sinkron Google Sheets
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <input
-            ref={galleryInputRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            onChange={handleFilesSelected}
-            disabled={disabled || isUploading || remainingSlots === 0}
-          />
-          <input
-            ref={cameraInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            className="hidden"
-            onChange={handleFilesSelected}
-            disabled={disabled || isUploading || remainingSlots === 0}
-          />
           <button
             type="button"
             disabled={disabled || isUploading || remainingSlots === 0}
-            onClick={() => cameraInputRef.current?.click()}
+            onClick={() => setShowCameraModal(true)}
             className="inline-flex items-center gap-1.5 rounded-full border border-[#D6E6FF] bg-[#EAF2FF] px-3 py-1.5 text-xs font-bold text-[#1554B5] transition hover:bg-[#D6E6FF] disabled:opacity-50"
           >
             <Camera className="h-3.5 w-3.5" />
             Kamera
           </button>
-          <button
-            type="button"
-            disabled={disabled || isUploading || remainingSlots === 0}
-            onClick={() => galleryInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#1554B5] bg-[#1554B5] px-3 py-1.5 text-xs font-bold text-white transition hover:bg-[#2573E8] disabled:opacity-50"
+
+          <label
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#1554B5] bg-[#1554B5] px-3 py-1.5 text-xs font-bold text-white transition hover:bg-[#2573E8] ${
+              disabled || isUploading || remainingSlots === 0 ? 'pointer-events-none opacity-50' : ''
+            }`}
           >
             {isUploading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <ImagePlus className="h-3.5 w-3.5" />
             )}
-            {isUploading ? 'Mengunggah...' : 'Pilih Foto'}
-          </button>
+            <span>{isUploading ? 'Mengunggah...' : 'Pilih Foto'}</span>
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              className="sr-only"
+              onChange={handleFilesSelected}
+              disabled={disabled || isUploading || remainingSlots === 0}
+            />
+          </label>
         </div>
       </div>
 
@@ -152,6 +146,16 @@ export function PhotoUploaderSection({
             </div>
           ))}
         </div>
+      )}
+
+      {showCameraModal && (
+        <CameraCaptureModal
+          onCaptureFile={(file) => {
+            setShowCameraModal(false);
+            void uploadFiles([file]);
+          }}
+          onClose={() => setShowCameraModal(false)}
+        />
       )}
     </div>
   );

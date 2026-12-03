@@ -1,9 +1,10 @@
-import { auth } from '../firebase/config';
+import { getActiveUserId } from './authService';
 import {
   DailyReportCategory,
   DailyReportStatus,
   EiSeedDefaults,
   EiSortHelpers,
+  formatDisplayDate,
   formatIndonesianDate,
   nextDailyReportStatus,
   normalizeWorkPlacement,
@@ -24,8 +25,8 @@ import {
 } from './sheetsStore';
 
 function requireUserId(expectedUserId: string): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) throw new Error('Pengguna harus masuk dengan Google terlebih dahulu.');
+  const uid = getActiveUserId();
+  if (!uid) throw new Error('Silakan isi identitas dan klik Masuk terlebih dahulu.');
   if (uid !== expectedUserId) throw new Error('Sesi akun berubah; operasi dibatalkan.');
   return uid;
 }
@@ -46,7 +47,7 @@ export function subscribeDailyWorkReports(
           workspaceId: d.workspaceId || EiSeedDefaults.SHARED_WORKSPACE_ID,
           userId: d.userId || '',
           reportCode: d.reportCode || '',
-          workDate: d.workDate || '',
+          workDate: d.workDate ? formatDisplayDate(d.workDate) : '',
           technicianName: d.technicianName || '',
           workPlacement: d.workPlacement || '',
           category: d.category || DailyReportCategory.DAILY_INSPECTION,
@@ -108,7 +109,8 @@ export async function addDailyWorkReport(
 ): Promise<string> {
   const uid = requireUserId(userId);
   const fallbackDate = formatIndonesianDate(new Date());
-  const cleanDate = (params.workDate || '').trim().slice(0, 40) || fallbackDate;
+  const cleanDate =
+    (params.workDate ? formatDisplayDate(params.workDate) : '').slice(0, 40) || fallbackDate;
   const cleanTech = (sanitizePersonNameOnly(params.technicianName) || params.technicianName.trim()).slice(0, 80);
   const cleanEquip = params.equipmentName.trim().slice(0, 140);
   const cleanLocation = params.workLocation.trim().slice(0, 140);
@@ -202,7 +204,8 @@ export async function updateDailyWorkReport(
   if (!existingReport.id) throw new Error('ID laporan harian tidak valid.');
 
   const fallbackDate = formatIndonesianDate(new Date());
-  const cleanDate = (params.workDate || '').trim().slice(0, 40) || fallbackDate;
+  const cleanDate =
+    (params.workDate ? formatDisplayDate(params.workDate) : '').slice(0, 40) || fallbackDate;
   const cleanTech = (sanitizePersonNameOnly(params.technicianName) || params.technicianName.trim()).slice(0, 80);
   const cleanEquip = params.equipmentName.trim().slice(0, 140);
   const cleanLocation = params.workLocation.trim().slice(0, 140);

@@ -2,30 +2,32 @@ import {
   Activity,
   AlarmClockCheck,
   AlertTriangle,
+  ArrowDownLeft,
+  ArrowUpRight,
   BarChart3,
+  BellRing,
   Boxes,
   CheckSquare,
-  ClipboardCheck,
   FileSpreadsheet,
   FileText,
   MapPin,
-  Plus,
   Users,
   Wrench,
 } from 'lucide-react';
 
 interface OperationalMenuGridProps {
   totalPersonnelCount: number;
-  dailyReportCount: number;
   inventoryItemCount?: number;
   unitStatusCount?: number;
+  openNotesCount?: number;
   canExport?: boolean;
-  canEditActivity?: boolean;
-  onOpenDailyReportTab: () => void;
-  onOpenDailyReportInput: () => void;
+  canEditInventory?: boolean;
+  onOpenInventoryInInput: () => void;
+  onOpenInventoryOutInput: () => void;
   onOpenInventoryTab: () => void;
   onOpenUnitStatusTab: () => void;
   onOpenWaReminder: () => void;
+  onOpenPersonnelNotes: () => void;
   onOpenPm: () => void;
   onOpenCm: () => void;
   onOpenBreakdown: () => void;
@@ -34,22 +36,21 @@ interface OperationalMenuGridProps {
   onOpenTeamRoster: () => void;
   onExportExcel: () => void;
   onExportPdf: () => void;
-  onExportInventoryExcel: () => void;
-  onExportInventoryPdf: () => void;
 }
 
 export function OperationalMenuGrid({
   totalPersonnelCount,
-  dailyReportCount,
   inventoryItemCount = 0,
   unitStatusCount = 0,
+  openNotesCount = 0,
   canExport = true,
-  canEditActivity = true,
-  onOpenDailyReportTab,
-  onOpenDailyReportInput,
+  canEditInventory = true,
+  onOpenInventoryInInput,
+  onOpenInventoryOutInput,
   onOpenInventoryTab,
   onOpenUnitStatusTab,
   onOpenWaReminder,
+  onOpenPersonnelNotes,
   onOpenPm,
   onOpenCm,
   onOpenBreakdown,
@@ -58,8 +59,6 @@ export function OperationalMenuGrid({
   onOpenTeamRoster,
   onExportExcel,
   onExportPdf,
-  onExportInventoryExcel,
-  onExportInventoryPdf,
 }: OperationalMenuGridProps) {
   const baseShortcuts = [
     {
@@ -77,6 +76,14 @@ export function OperationalMenuGrid({
       iconColor: 'text-[#0E9F8B]',
       bgColor: 'bg-[#E6FAF6]',
       onClick: onOpenUnitStatusTab,
+    },
+    {
+      key: 'notes',
+      label: openNotesCount > 0 ? `Catatan Tim (${openNotesCount})` : 'Catatan Personil',
+      icon: BellRing,
+      iconColor: 'text-[#E11D48]',
+      bgColor: 'bg-[#FFF1F2]',
+      onClick: onOpenPersonnelNotes,
     },
     {
       key: 'pm',
@@ -157,93 +164,65 @@ export function OperationalMenuGrid({
       <div className="mb-3 flex items-center justify-between gap-2">
         <div>
           <h3 className="text-base font-extrabold text-[#162742]">Menu Operasional</h3>
-          <p className="text-[11px] text-[#526684]">Akses cepat operasional harian, Status Unit &amp; Inventory</p>
+          <p className="text-[11px] text-[#526684]">
+            Input cepat barang masuk/keluar, status unit, &amp; koordinasi tim
+          </p>
         </div>
 
         <button
           type="button"
           onClick={onOpenWaReminder}
-          className="inline-flex items-center gap-1.5 rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-3 py-1.5 text-xs font-bold text-[#059669] transition hover:bg-[#D1FAE5]"
+          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-3 py-1.5 text-xs font-bold text-[#059669] transition hover:bg-[#D1FAE5]"
         >
           <AlarmClockCheck className="h-3.5 w-3.5" />
           WA 16:00
         </button>
       </div>
 
-      {/* Spotlight Daily Work Report Gradient Card */}
-      <div
-        onClick={onOpenDailyReportTab}
-        className="mb-3 flex cursor-pointer items-center justify-between gap-3 rounded-[20px] bg-gradient-to-r from-[#1554B5] via-[#2573E8] to-[#0E9F8B] px-4 py-3.5 text-white shadow-md transition hover:shadow-lg"
-      >
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border border-white/30 bg-white/20">
-            <ClipboardCheck className="h-5 w-5 text-white" />
-          </div>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-extrabold text-white">
-              Daily Work Report ({dailyReportCount})
-            </p>
-            <p className="truncate text-xs text-[#DBEAFE]">
-              Catat aktivitas harian, jam kerja, hasil &amp; dokumentasi lapangan
-            </p>
-          </div>
-        </div>
-
-        {canEditActivity && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenDailyReportInput();
-            }}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white px-3.5 py-1.5 text-xs font-extrabold text-[#1554B5] shadow-xs transition hover:bg-[#EAF2FF]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Isi
-          </button>
-        )}
-      </div>
-
-      {/* Export Inventory Quick Card on Beranda (Management only) */}
-      {canExport && (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[#BFD5F8] bg-gradient-to-r from-[#EEF5FF] via-white to-[#ECFDF5] px-4 py-3 shadow-xs">
-          <div
-            onClick={onOpenInventoryTab}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-3"
-          >
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-[#0F2C59] text-white">
-              <Boxes className="h-5 w-5" />
+      {/* Prominent Quick Action: Input Barang Masuk (IN) & Input Barang Keluar (OUT) */}
+      <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <button
+          type="button"
+          onClick={canEditInventory ? onOpenInventoryInInput : onOpenInventoryTab}
+          className="flex min-h-[60px] items-center justify-between gap-3 rounded-[20px] border border-[#A7F3D0] bg-gradient-to-r from-[#059669] to-[#0E9F8B] px-4 py-3 text-left text-white shadow-sm transition hover:shadow-md"
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/20">
+              <ArrowDownLeft className="h-5 w-5 text-white" />
             </div>
             <div className="min-w-0">
-              <p className="truncate text-xs font-extrabold text-[#162742] sm:text-sm">
-                Export Inventory (Stock + In - Out = Sisa Stock)
-              </p>
-              <p className="truncate text-[11px] text-[#526684]">
-                {inventoryItemCount} item tercatat • Rapi per Field &amp; Total Harga Keseluruhan
+              <p className="truncate text-sm font-extrabold">Input Barang Masuk (IN)</p>
+              <p className="truncate text-[11px] text-emerald-50">
+                Catat penerimaan multi-barang &amp; scan QR/Barcode
               </p>
             </div>
           </div>
+          <span className="shrink-0 whitespace-nowrap rounded-full bg-white px-3 py-1 text-[11px] font-extrabold text-[#059669]">
+            + IN
+          </span>
+        </button>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onExportInventoryExcel}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#059669] px-3 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              <span>Export Inventory Excel</span>
-            </button>
-            <button
-              type="button"
-              onClick={onExportInventoryPdf}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#7C3AED] px-3 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-violet-700"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>Export Inventory PDF</span>
-            </button>
+        <button
+          type="button"
+          onClick={canEditInventory ? onOpenInventoryOutInput : onOpenInventoryTab}
+          className="flex min-h-[60px] items-center justify-between gap-3 rounded-[20px] border border-[#BFD5F8] bg-gradient-to-r from-[#1554B5] to-[#2573E8] px-4 py-3 text-left text-white shadow-sm transition hover:shadow-md"
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/20">
+              <ArrowUpRight className="h-5 w-5 text-white" />
+            </div>
+            <div className="min-w-0">
+              <p className="truncate text-sm font-extrabold">Input Barang Keluar (OUT)</p>
+              <p className="truncate text-[11px] text-blue-50">
+                Keluarkan barang ke 1 atau beberapa tujuan (MP)
+              </p>
+            </div>
           </div>
-        </div>
-      )}
+          <span className="shrink-0 whitespace-nowrap rounded-full bg-white px-3 py-1 text-[11px] font-extrabold text-[#1554B5]">
+            - OUT
+          </span>
+        </button>
+      </div>
 
       {/* Operational Shortcuts */}
       <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">

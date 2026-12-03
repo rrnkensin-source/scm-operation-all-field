@@ -1,27 +1,33 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
-  Building2,
+  Calendar,
   Loader2,
-  Lock,
   RefreshCw,
   Trash2,
   X,
 } from 'lucide-react';
 import {
+  ALL_WORK_PLACEMENTS_LABEL,
   DailyReportCategory,
   DailyReportStatus,
   EiSeedDefaults,
-  formatIndonesianDate,
+  formatDisplayDate,
+  formatWorkPlacementList,
+  hasAllPlacementAccess,
+  isAllPlacementValue,
   normalizeWorkPlacement,
   parseDailyReportCategory,
   parseDailyReportStatus,
+  parseWorkPlacementList,
   resolveDailyReportPhotos,
   sanitizePersonNameOnly,
+  toDateInputValue,
   type DailyWorkReport,
   type InventoryMovementType,
   type TeamMember,
 } from '../models/eiModels';
 import { PhotoUploaderSection } from './PhotoUploaderSection';
+import { PlacementMultiSelectField } from './PlacementMultiSelectField';
 
 export interface DailyReportSubmitPayload {
   workDate: string;
@@ -49,6 +55,7 @@ interface DailyWorkReportModalProps {
   placementOptions?: string[];
   defaultWorkPlacement?: string;
   allowSelectPlacement?: boolean;
+  allowAllWorkPlacements?: boolean;
   restrictedPlacement?: string | null;
   canEdit: boolean;
   isSubmitting: boolean;
@@ -71,6 +78,7 @@ export function DailyWorkReportModal({
   placementOptions = [],
   defaultWorkPlacement = '',
   allowSelectPlacement = true,
+  allowAllWorkPlacements = true,
   restrictedPlacement = null,
   canEdit,
   isSubmitting,
@@ -131,31 +139,70 @@ export function DailyWorkReportModal({
     return match || techOptions[0] || EiSeedDefaults.TEKNISI_1_NAME;
   })();
 
-  const [workDate, setWorkDate] = useState(
-    existingReport?.workDate || formatIndonesianDate(new Date())
+  const toTimeInputValue = (raw?: string | null, fallback = '08:00'): string => {
+    const clean = (raw || '').trim().replace('.', ':');
+    const match = /^(\d{1,2}):(\d{1,2})$/.exec(clean);
+    if (!match) return fallback;
+    const hh = String(Math.min(23, Math.max(0, parseInt(match[1], 10)))).padStart(2, '0');
+    const mm = String(Math.min(59, Math.max(0, parseInt(match[2], 10)))).padStart(2, '0');
+    return `${hh}:${mm}`;
+  };
+
+  const cleanPlacementOptions = useMemo(() => {
+    const set = new Set<string>();
+    placementOptions.forEach((opt) => {
+      parseWorkPlacementList(opt).forEach((item) => {
+        if (!isAllPlacementValue(item)) set.add(item);
+      });
+    });
+    if (existingReport?.workPlacement) {
+      parseWorkPlacementList(existingReport.workPlacement).forEach((item) => {
+        if (!isAllPlacementValue(item)) set.add(item);
+      });
+    }
+    return Array.from(set);
+  }, [placementOptions, existingReport?.workPlacement]);
+
+  const [workDateInput, setWorkDateInput] = useState(() =>
+    toDateInputValue(existingReport?.workDate || new Date())
   );
   const [technicianName, setTechnicianName] = useState(initialTech);
+  const [placementTouched, setPlacementTouched] = useState(
+    Boolean(existingReport?.workPlacement?.trim())
+  );
   const [workPlacement, setWorkPlacement] = useState(() => {
-    const memberWp = memberPlacementMap.get(sanitizePersonNameOnly(initialTech).toLowerCase()) || '';
+    const existingWp = normalizeWorkPlacement(existingReport?.workPlacement);
+    if (existingWp) {
+      if (isAllPlacementValue(existingWp)) return ALL_WORK_PLACEMENTS_LABEL;
+      return formatWorkPlacementList(parseWorkPlacementList(existingWp)) || existingWp;
+    }
     if (!allowSelectPlacement && (restrictedPlacement || defaultWorkPlacement)) {
       return restrictedPlacement || defaultWorkPlacement;
     }
-    return (
-      memberWp ||
-      normalizeWorkPlacement(existingReport?.workPlacement) ||
-      restrictedPlacement ||
-      defaultWorkPlacement ||
-      ''
-    );
+    const initialMemberRaw =
+      memberPlacementMap.get(sanitizePersonNameOnly(initialTech).toLowerCase()) || '';
+    const initialMemberList = parseWorkPlacementList(initialMemberRaw);
+    if (initialMemberList.length >= 1 && !initialMemberList.some((p) => hasAllPlacementAccess(p))) {
+      return formatWorkPlacementList(initialMemberList);
+    }
+    if (defaultWorkPlacement && !hasAllPlacementAccess(defaultWorkPlacement)) {
+      return formatWorkPlacementList(parseWorkPlacementList(defaultWorkPlacement)) || defaultWorkPlacement;
+    }
+    return allowAllWorkPlacements
+      ? ALL_WORK_PLACEMENTS_LABEL
+      : formatWorkPlacementList(cleanPlacementOptions);
   });
 
   const selectedMemberPlacement =
     memberPlacementMap.get(sanitizePersonNameOnly(technicianName).toLowerCase()) || '';
-  const lockedPlacement =
-    !allowSelectPlacement
-      ? restrictedPlacement || defaultWorkPlacement || selectedMemberPlacement || workPlacement
-      : selectedMemberPlacement;
-  const effectivePlacement = normalizeWorkPlacement(lockedPlacement || workPlacement);
+  const isPlacementLocked = !allowSelectPlacement;
+  const effectivePlacement = isPlacementLocked
+    ? normalizeWorkPlacement(
+        restrictedPlacement || defaultWorkPlacement || selectedMemberPlacement || workPlacement
+      )
+    : isAllPlacementValue(workPlacement)
+    ? ALL_WORK_PLACEMENTS_LABEL
+    : formatWorkPlacementList(parseWorkPlacementList(workPlacement));
 
   const [category, setCategory] = useState<DailyReportCategory>(
     existingReport ? parseDailyReportCategory(existingReport.category) : initialCategory
@@ -165,8 +212,12 @@ export function DailyWorkReportModal({
   const [activityDescription, setActivityDescription] = useState(
     existingReport?.activityDescription || ''
   );
-  const [startTime, setStartTime] = useState(existingReport?.startTime || '08.00');
-  const [endTime, setEndTime] = useState(existingReport?.endTime || '09.00');
+  const [startTime, setStartTime] = useState(() =>
+    toTimeInputValue(existingReport?.startTime, '08:00')
+  );
+  const [endTime, setEndTime] = useState(() =>
+    toTimeInputValue(existingReport?.endTime, '09:00')
+  );
   const [workResult, setWorkResult] = useState(existingReport?.workResult || '');
   const [status, setStatus] = useState<DailyReportStatus>(
     existingReport ? parseDailyReportStatus(existingReport.status) : DailyReportStatus.PROSES
@@ -181,18 +232,38 @@ export function DailyWorkReportModal({
 
   const handleTechnicianChange = (nextTech: string) => {
     setTechnicianName(nextTech);
+    if (!allowSelectPlacement) {
+      if (restrictedPlacement || defaultWorkPlacement) {
+        setWorkPlacement(restrictedPlacement || defaultWorkPlacement);
+      }
+      return;
+    }
+    if (placementTouched) return;
     const memberWp = memberPlacementMap.get(sanitizePersonNameOnly(nextTech).toLowerCase()) || '';
-    const nextWp =
-      !allowSelectPlacement && (restrictedPlacement || defaultWorkPlacement)
-        ? restrictedPlacement || defaultWorkPlacement
-        : memberWp || defaultWorkPlacement || '';
-    setWorkPlacement(nextWp);
+    const nextList = parseWorkPlacementList(memberWp);
+    if (nextList.length >= 1 && !nextList.some((p) => hasAllPlacementAccess(p))) {
+      setWorkPlacement(formatWorkPlacementList(nextList));
+    } else if (defaultWorkPlacement && !hasAllPlacementAccess(defaultWorkPlacement)) {
+      setWorkPlacement(
+        formatWorkPlacementList(parseWorkPlacementList(defaultWorkPlacement)) || defaultWorkPlacement
+      );
+    } else {
+      setWorkPlacement(
+        allowAllWorkPlacements
+          ? ALL_WORK_PLACEMENTS_LABEL
+          : formatWorkPlacementList(cleanPlacementOptions)
+      );
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!technicianName.trim()) {
       setError('Nama teknisi wajib dipilih.');
+      return;
+    }
+    if (!effectivePlacement) {
+      setError('Penempatan Kerja / Field wajib dipilih minimal 1 lokasi.');
       return;
     }
     if (!equipmentName.trim()) {
@@ -215,15 +286,15 @@ export function DailyWorkReportModal({
     setError(null);
 
     await onSubmit({
-      workDate,
+      workDate: formatDisplayDate(workDateInput),
       technicianName,
       workPlacement: effectivePlacement,
       category,
       equipmentName,
       workLocation,
       activityDescription,
-      startTime,
-      endTime,
+      startTime: (startTime || '08:00').replace(':', '.'),
+      endTime: (endTime || '09:00').replace(':', '.'),
       workResult,
       status,
       issuesFound,
@@ -245,8 +316,9 @@ export function DailyWorkReportModal({
                 {existingReport.equipmentName}
               </h3>
               <p className="text-xs text-[#526684]">
-                {sanitizePersonNameOnly(existingReport.technicianName)} • {existingReport.workDate} (
-                {existingReport.startTime}–{existingReport.endTime} WIB)
+                {sanitizePersonNameOnly(existingReport.technicianName)} •{' '}
+                {formatDisplayDate(existingReport.workDate)} ({existingReport.startTime}–
+                {existingReport.endTime} WIB)
               </p>
             </div>
             <button
@@ -344,17 +416,22 @@ export function DailyWorkReportModal({
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-bold text-[#162742]">
-                1. Tanggal Pekerjaan
+              <label className="mb-1 flex items-center justify-between text-xs font-bold text-[#162742]">
+                <span>1. Tanggal Pekerjaan</span>
+                <span className="rounded bg-[#EEF5FF] px-1.5 py-0.5 text-[10px] font-extrabold text-[#1554B5]">
+                  {formatDisplayDate(workDateInput)}
+                </span>
               </label>
-              <input
-                type="text"
-                maxLength={40}
-                value={workDate}
-                onChange={(e) => setWorkDate(e.target.value)}
-                placeholder="Contoh: 25 Nov 2026"
-                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm text-[#162742] focus:border-[#2573E8] focus:outline-none"
-              />
+              <div className="relative">
+                <Calendar className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#1554B5]" />
+                <input
+                  type="date"
+                  value={workDateInput}
+                  onChange={(e) => setWorkDateInput(e.target.value)}
+                  className="w-full rounded-xl border border-[#D5E2F4] bg-white py-2.5 pr-3 pl-9 text-sm font-bold text-[#162742] focus:border-[#2573E8] focus:outline-none"
+                  required
+                />
+              </div>
             </div>
             <div>
               <label className="mb-1 block text-xs font-bold text-[#162742]">
@@ -377,38 +454,18 @@ export function DailyWorkReportModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-bold text-[#162742]">
-              Penempatan Kerja / Site {lockedPlacement ? '(Terkunci sesuai Tim)' : ''}
-            </label>
-            {allowSelectPlacement && !lockedPlacement ? (
-              <select
-                value={workPlacement}
-                onChange={(e) => setWorkPlacement(e.target.value)}
-                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 text-sm font-semibold text-[#162742] focus:border-[#2573E8] focus:outline-none"
-              >
-                <option value="">Umum / Semua Penempatan</option>
-                {Array.from(
-                  new Set([...(workPlacement ? [workPlacement] : []), ...placementOptions].filter(Boolean))
-                ).map((wp) => (
-                  <option key={wp} value={wp}>
-                    {wp}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3.5 py-2.5 text-xs font-bold text-[#1554B5]">
-                <span className="inline-flex items-center gap-1.5">
-                  <Building2 className="h-3.5 w-3.5 shrink-0" />
-                  {effectivePlacement || '-'}
-                </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-[#1554B5]">
-                  <Lock className="h-3 w-3" />
-                  Sesuai List Tim
-                </span>
-              </div>
-            )}
-          </div>
+          <PlacementMultiSelectField
+            isLocked={isPlacementLocked}
+            lockedValue={effectivePlacement}
+            options={cleanPlacementOptions}
+            value={workPlacement}
+            allowGlobalAllOption={allowAllWorkPlacements}
+            onChange={(next) => {
+              setPlacementTouched(true);
+              setWorkPlacement(next);
+              setError(null);
+            }}
+          />
 
           <div>
             <label className="mb-1.5 block text-xs font-bold text-[#162742]">
@@ -490,12 +547,11 @@ export function DailyWorkReportModal({
                 7. Jam Mulai (WIB)
               </label>
               <input
-                type="text"
-                maxLength={20}
+                type="time"
                 value={startTime}
                 onChange={(e) => setStartTime(e.target.value)}
-                placeholder="08.00"
-                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 font-mono text-sm text-[#162742] focus:border-[#2573E8] focus:outline-none"
+                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 font-mono text-sm font-bold text-[#162742] focus:border-[#2573E8] focus:outline-none"
+                required
               />
             </div>
             <div>
@@ -503,12 +559,11 @@ export function DailyWorkReportModal({
                 8. Jam Selesai (WIB)
               </label>
               <input
-                type="text"
-                maxLength={20}
+                type="time"
                 value={endTime}
                 onChange={(e) => setEndTime(e.target.value)}
-                placeholder="10.00"
-                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 font-mono text-sm text-[#162742] focus:border-[#2573E8] focus:outline-none"
+                className="w-full rounded-xl border border-[#D5E2F4] bg-white px-3.5 py-2.5 font-mono text-sm font-bold text-[#162742] focus:border-[#2573E8] focus:outline-none"
+                required
               />
             </div>
           </div>

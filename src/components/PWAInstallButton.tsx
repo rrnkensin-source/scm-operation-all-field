@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Download, Share, Smartphone, WifiOff, X } from 'lucide-react';
+import { CheckCircle2, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -38,10 +38,14 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
         <button
           type="button"
           onClick={handleClick}
-          className={`inline-flex items-center justify-center gap-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3.5 py-2 text-xs font-bold text-[#1554B5] shadow-xs transition hover:bg-[#DDEAFF] active:scale-[0.98] ${className}`}
+          className={`inline-flex items-center justify-center gap-2 rounded-xl border border-[#BFD5F8] bg-[#EEF5FF] px-3 py-1.5 text-xs font-bold text-[#1554B5] shadow-xs transition hover:bg-[#DDEAFF] active:scale-[0.98] whitespace-nowrap ${className}`}
           title="Pasang aplikasi ke perangkat Anda"
         >
-          <Download className="h-4 w-4 shrink-0" />
+          <img
+            src="/pwa-192x192.png"
+            alt="Logo SCM Operation & EII"
+            className="h-5 w-5 shrink-0 rounded-full bg-white object-contain"
+          />
           <span>{compact ? 'Install App' : 'Pasang di Perangkat'}</span>
         </button>
       )}
@@ -53,12 +57,12 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
               <div className="flex items-center gap-3">
                 <img
                   src="/pwa-192x192.png"
-                  alt="SCM Operation & EII Team"
-                  className="h-12 w-12 rounded-xl border border-slate-200 object-cover shadow-xs"
+                  alt="SCM Operation & EII"
+                  className="h-12 w-12 rounded-full border border-slate-200 bg-white object-contain shadow-xs"
                 />
                 <div>
                   <h3 className="text-base font-extrabold text-[#162742]">
-                    SCM Operation &amp; EII Team
+                    SCM Operation &amp; EII
                   </h3>
                   <p className="text-xs text-slate-500">Pasang aplikasi ke layar utama HP atau Desktop</p>
                 </div>
